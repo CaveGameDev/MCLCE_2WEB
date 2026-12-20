@@ -4,9 +4,9 @@ WebAssembly + WebGL2 port of Minecraft: Nintendo Switch Edition (title ID
 `01006BD001E06000`, v0). The game's ARM64 `main` and `sdk` modules are lifted
 to C, linked with a portable runtime and an Emscripten/WebGL2 layer.
 
-This repository holds the source code and the files needed to compile the
-browser build. The game data, keys, NSP, build output and the Emscripten SDK
-are not in the repository.
+This repository holds the source code, the decrypted game data needed to
+build and run the browser build, and the build scripts. The original NSP and
+the Emscripten SDK are not in the repository.
 
 ## Layout
 
@@ -16,6 +16,8 @@ are not in the repository.
 | `web_target/` | Web target: `runtime/` (C runtime, NVN HLE, WebGL2 backend), `web/` (JS bridges: input, audio, FS, save, net), `shell/` (UI), `stubs/` (headers), `shaders/` (GLSL ES converter), `build_runtime.sh`, `build_wasm.sh`, `build_game.sh`, `index.html`, `out_serve.py`. |
 | `switch-wiiu-recomp-main/` | Recompilation runtime (kernel, NVN HLE, FS, services) and recompiler used by the lift tools. |
 | `build/lifted/{main,sdk}/` | Lifted C sources of the game (`main`) and the SDK (`sdk`). |
+| `nsp_decrypted/` | Decrypted game data used by the build: `program/sec0_pfs0/` (exefs: `main`, `sdk`, ...), `program/sec1_romfs/` (romfs, 569 files), `program/sec2_pfs0/`, `control/`, `manual/`, `meta/`. |
+| `keys/`, `nsp_raw/` | Title keys and the small NSP container files (certificate, ticket, cnmt, small NCAs). |
 | `tools/` | Data and build tools (`extract_nsp.py`, `unpack.py`, `lift_main.py`, `extract_shaders.py`, `build_shaders.py`, `pack_client_data.py`, `serve.py`, ...), reference headers, and bundled third-party sources (`external/lz4-1.10.0`, `external/zstd-1.5.6`, `external/refs/lasrecomp-maxwell`). |
 
 ## Requirements
@@ -26,24 +28,32 @@ are not in the repository.
   `build_runtime.sh` and `build_wasm.sh` use the SDK's bundled Python when it
   is present, else `python` from `PATH`.
 - A shell that runs bash scripts (Linux, macOS or Git Bash on Windows).
-- Your own copy of the game NSP and your own title keys (not included).
-  A game dump is still required to build: the build preloads the game
-  executable as `/exefs` and packs the game assets into `out/client.data`.
+- Git LFS is not needed. No game dump is needed for a normal build; the
+  decrypted game files are in `nsp_decrypted/`.
 - Python 3 packages `cryptography`, `lz4`, `capstone` and `unicorn` only when
   you re-run the asset extraction or lifting tools.
 
-## 1. Game data (needed for the build)
+## 1. Game data
 
-Put your own NSP in the repository root and a `keys/prod.keys` file (lines of
-the form `keyname = hex`), then run:
+The build uses `nsp_decrypted/program/sec0_pfs0/` (preloaded as `/exefs`) and
+`nsp_decrypted/program/sec1_romfs/` (packed into `out/client.data` as
+`/romfs`). Both are in the repository, so no extra step is needed.
+
+The large raw files are left out because GitHub rejects files over 100 MB on
+a normal push: the original NSP, `nsp_decrypted/program/sec1_romfs.bin` and
+`nsp_raw/396c8de30ba151ba78b842802fc5fe9f.nca`. All game files they contain
+are already in `nsp_decrypted/`.
+
+To regenerate the raw data from your own NSP put it in the repository root
+and run:
 
 ```bash
 python tools/extract_nsp.py "Minecraft Nintendo Switch Edition [01006bd001e06000][v0].nsp" nsp_raw
 python tools/unpack.py
 ```
 
-This creates `nsp_decrypted/program/sec0_pfs0/` (exefs) and
-`nsp_decrypted/program/sec1_romfs/` (romfs). Both are ignored by git.
+This writes `nsp_raw/`, `nsp_decrypted/program/sec0_pfs0/`,
+`nsp_decrypted/program/sec1_romfs/` and the other `nsp_decrypted/` folders.
 
 ## 2. Build
 
@@ -87,8 +97,8 @@ python tools/build_shaders.py     # -> web_target/runtime/mc_shaders.h
 ## Notes
 
 - All temporary and cache files stay under `build/tmp`.
-- Game data, keys, the NSP, `out/`, build objects and the Emscripten SDK are
-  not tracked (see `.gitignore`).
+- `out/`, build objects, the Emscripten SDK and `tools/pydeps/` are ignored by
+  git (see `.gitignore`).
 - Third-party components keep their own licenses: `switch-wiiu-recomp-main/`,
   `tools/external/lz4-1.10.0/`, `tools/external/zstd-1.5.6/` and
   `tools/external/refs/lasrecomp-maxwell/`.

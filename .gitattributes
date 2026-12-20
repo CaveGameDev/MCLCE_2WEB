@@ -1,0 +1,4 @@
+# Game data: keep bytes exactly as-is (no line-ending conversion)
+nsp_decrypted/** -text
+nsp_raw/** -text
+keys/** -text

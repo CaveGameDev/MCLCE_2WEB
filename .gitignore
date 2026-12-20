@@ -1,11 +1,12 @@
-# Build output and local game data (not part of the source tree)
+# Build output
 /build/*
 !/build/lifted/
 /out/
-/nsp_raw/
-/nsp_decrypted/
-/keys/
 /save/
+
+# Large raw game images not needed for the build (see README)
+/nsp_decrypted/program/sec1_romfs.bin
+/nsp_raw/396c8de30ba151ba78b842802fc5fe9f.nca
 
 # Local toolchains and downloaded Python packages
 /tools/emsdk/

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SoftwareLegalInformation>
+  <OutputDateTime>2017-04-12T11:42:40.099Z</OutputDateTime>
+  <CopyrightNotations>
+    <TechnologyName>NintendoSDK_libcurl</TechnologyName>
+    <TechnologyName>NEX</TechnologyName>
+  </CopyrightNotations>
+  <DeclarationRequiredNotations>
+    <TechnologyName>Unity</TechnologyName>
+    <TechnologyName>NintendoWare_Bezel_Engine</TechnologyName>
+    <TechnologyName>NintendoSDK_libcurl</TechnologyName>
+    <TechnologyName>NintendoSDK_movie</TechnologyName>
+    <TechnologyName>NEX</TechnologyName>
+    <TechnologyName>NEX　</TechnologyName>
+    <TechnologyName>nlib_LZ4</TechnologyName>
+    <TechnologyName>nlib_bsdiff</TechnologyName>
+    <TechnologyName>glew</TechnologyName>
+    <TechnologyName>Capstone</TechnologyName>
+  </DeclarationRequiredNotations>
+  <ProductRegions>
+    <Usa>true</Usa>
+    <Japan>true</Japan>
+    <Europe>true</Europe>
+  </ProductRegions>
+  <FormatVersion>0.0.5</FormatVersion>
+  <ApplicationId>0x01006bd001e06000</ApplicationId>
+  <DataHash>4492f9595c05b7b715491b1fa3bcb</DataHash>
+</SoftwareLegalInformation>

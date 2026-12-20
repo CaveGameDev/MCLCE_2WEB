@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ContentMeta>
+  <Type>Application</Type>
+  <Id>0x01006bd001e06000</Id>
+  <Version>0</Version>
+  <RequiredDownloadSystemVersion>0</RequiredDownloadSystemVersion>
+  <Content>
+    <Type>LegalInformation</Type>
+    <Id>1b2c9b0677ba5200da4a4f02d18228a6</Id>
+    <Size>122368</Size>
+    <Hash>1b2c9b0677ba5200da4a4f02d18228a6260640bdf5da96c0eb9b282d18a5bc46</Hash>
+    <KeyGeneration>0</KeyGeneration>
+  </Content>
+  <Content>
+    <Type>Program</Type>
+    <Id>396c8de30ba151ba78b842802fc5fe9f</Id>
+    <Size>534822912</Size>
+    <Hash>396c8de30ba151ba78b842802fc5fe9f5d4f3b325d1decc55296333f721bd877</Hash>
+    <KeyGeneration>0</KeyGeneration>
+  </Content>
+  <Content>
+    <Type>Control</Type>
+    <Id>d497689de3de5478d0864ed67313e4f0</Id>
+    <Size>1242624</Size>
+    <Hash>d497689de3de5478d0864ed67313e4f06fdb48de878561493b6eb58d40a25bf7</Hash>
+    <KeyGeneration>0</KeyGeneration>
+  </Content>
+  <Content>
+    <Type>Meta</Type>
+    <Id>1037b14fb474ef8eb78a6440bd685d99</Id>
+    <Size>4096</Size>
+    <Hash>1037b14fb474ef8eb78a6440bd685d99cb185ac965488c8dbcb84c2363689477</Hash>
+    <KeyGeneration>0</KeyGeneration>
+  </Content>
+  <Digest>07341947eec73a4972ab875d966ab1126aa92e81c891018a2c743acee3a8368d</Digest>
+  <KeyGenerationMin>0</KeyGenerationMin>
+  <RequiredSystemVersion>0</RequiredSystemVersion>
+  <PatchId>0x01006bd001e06800</PatchId>
+</ContentMeta>
