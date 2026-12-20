@@ -176,6 +176,7 @@ typedef struct Wgl2Program {
     GLuint      gl_prog;
     bool        linked;
     bool        fallback;
+    GLint       alpha_loc;   // uniform mc_alpha_test (alpha test discard); -1 = none
     int         n_ubo_binds;
     Wgl2UboBind ubo_binds[WGL2_MAX_UBO_BINDS];
 } Wgl2Program;
@@ -1683,6 +1684,43 @@ static void wgl2_collect_samplers(const char *src, char names[][24], int *n, int
 //   stage 0 (VS): CB<n> -> VCB<n>, declared sampler t<n> -> vt<n>
 //   stage 1 (FS): CB<n> -> FCB<n>
 // (RScale/Tint only exist in fragment shaders.)
+// Alpha test: NVN ColorState byte 2 holds the alpha compare function of the
+// bound color state (0 off, 1 NEVER .. 8 ALWAYS) and R.alpha_ref is the
+// reference alpha.  WebGL2 has no alpha test, so translated fragment shaders
+// (they all end in "out vec4 c0") get a small discard block driven by the
+// uniform mc_alpha_test (x = compare function, 0 = off; y = reference alpha).
+static char *wgl2_inject_alpha_test(char *src) {
+    if (!src || !strstr(src, "out vec4 c0")) return src;
+    const char *nl = strchr(src, '\n');
+    const char *last = strrchr(src, '}');
+    if (!nl || !last) return src;
+    static const char decl[] = "uniform highp vec2 mc_alpha_test;\n";
+    static const char body[] =
+        "\n  if (mc_alpha_test.x > 0.5) {\n"
+        "    float mca = c0.a, mcf = mc_alpha_test.x, mcr = mc_alpha_test.y;\n"
+        "    bool mcok = mcf < 1.5 ? false : (mcf < 2.5 ? mca < mcr : (mcf < 3.5 ? abs(mca - mcr) < (0.5 / 255.0) :\n"
+        "      (mcf < 4.5 ? mca <= mcr : (mcf < 5.5 ? mca > mcr : (mcf < 6.5 ? abs(mca - mcr) >= (0.5 / 255.0) :\n"
+        "      (mcf < 7.5 ? mca >= mcr : true))))));\n"
+        "    if (!mcok) discard;\n"
+        "  }\n";
+    size_t h = (size_t)(nl - src) + 1u;
+    size_t m = (size_t)(last - src);
+    size_t dl = sizeof decl - 1u, bl = sizeof body - 1u;
+    size_t tl = strlen(last + 1);
+    char *out = (char *)malloc(strlen(src) + dl + bl + 4u);
+    if (!out) return src;
+    size_t o = 0;
+    memcpy(out + o, src, h); o += h;
+    memcpy(out + o, decl, dl); o += dl;
+    memcpy(out + o, src + h, m - h); o += m - h;
+    memcpy(out + o, body, bl); o += bl;
+    memcpy(out + o, last, 1u); o += 1u;
+    memcpy(out + o, last + 1, tl); o += tl;
+    out[o] = 0;
+    free(src);
+    return out;
+}
+
 static char *wgl2_transform_stage_src(const char *src, int stage) {
     if (!src) return NULL;
     char samp[16][24];
@@ -1736,6 +1774,7 @@ static char *wgl2_transform_stage_src(const char *src, int stage) {
         }
     }
     out[o] = 0;
+    if (stage == 1) out = wgl2_inject_alpha_test(out);
     return out;
 }
 
@@ -1839,6 +1878,8 @@ static void wgl2_setup_program_bindings(Wgl2Program *wp, const char *vsrc, const
             LOG("[nvn/webgl2] sampler %s -> unit %d (stage=%d slot=%d)\n", base, unit, stage, slot);
         }
     }
+    wp->alpha_loc = glGetUniformLocation(wp->gl_prog, "mc_alpha_test");
+    if (wp->alpha_loc < 0) wp->alpha_loc = -1;
 }
 
 static const char *wgl2_stage_glsl(NvnProgram *p, uint32_t stage, uint64_t *out_hash) {
@@ -2828,6 +2869,12 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
     g_cap_dbg_bind = do_cap_draw || do_cap_big;
     wgl2_bind_resources(wp);
     g_cap_dbg_bind = 0;
+    if (wp->alpha_loc >= 0) {
+        uint32_t at = (uint32_t)R.color_state[2];
+        float af = (at != 0u && at != 8u) ? (float)at : 0.0f;
+        glUniform2f(wp->alpha_loc, af, R.alpha_ref);
+        if (af > 0.0f) wgl2_log_once(15u, "alpha test on: fragment discard by ColorState alpha function");
+    }
     if (g_dbg.draw_logs < 64u || do_cap_draw || do_cap_big) {
         const CmdHdr *dh = h;
         uint32_t prim = (uint32_t)(dh->flags & 0xFu);
