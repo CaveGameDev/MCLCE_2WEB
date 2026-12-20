@@ -13,10 +13,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
+#include <emscripten/threading.h>
 #include <GLES3/gl3.h>
 #else
 #error "webgl2_backend.c requires Emscripten (__EMSCRIPTEN__). Use host_null_backend.c for native headless builds."
@@ -269,6 +271,27 @@ static struct {
     // Stats
     uint64_t          st_draws, st_clears, st_programs, st_uploads;
     uint32_t          log_budget;
+
+    // Draw buffer mask of the FBO currently bound (bit i = GL_COLOR_ATTACHMENT0+i
+    // is a draw buffer).  Draw buffer state belongs to the FBO object.
+    uint8_t           cur_draw_mask;
+    double            last_present_ms;            // emscripten_get_now() of the last present
+    double            present_period_ms;          // wall-clock frame period (16.67 = 60 Hz)
+    NvnTexture       *last_present_tex;           // window texture of the last present (F2 screenshot)
+    double            perf_last_ms;               // [gl2perf] wall clock of the last present log
+    double            perf_commit_ms;             // [gl2perf] time spent in the last commit_frame
+    uint32_t          perf_frames;                // [gl2perf] presents so far
+    uint64_t          perf_last_draws;            // [gl2perf] st_draws at the last log
+
+    // Texture unit binding shadow used by wgl2_bind_resources: the game binds
+    // every stream/slot on every draw, but most units stay empty; only units
+    // whose state differs from this shadow get GL calls.  wgl2_tex_units_reset()
+    // clears the shadow whenever texture bindings are changed elsewhere.
+    int               cur_active_unit;            // GL active texture unit (-1 = unknown)
+    uint32_t          tu_known;                   // bit u: shadows for unit u are valid
+    GLenum            tu_tgt[32];                 // bound target of tu_id (0 = no texture)
+    GLuint            tu_id[32];                  // bound texture (0 = none)
+    GLuint            tu_smp[32];                 // bound sampler object (0 = none)
 } g_gl2;
 
 // ============================================================================
@@ -340,6 +363,9 @@ typedef struct Wgl2State {
     uint32_t    draws_this_batch;
     uint32_t    unsupported_mask_lo;
     uint32_t    unsupported_mask_hi;
+
+    // Per-target color state (NVN is per render target, WebGL2 is per draw buffer).
+    uint8_t     rt_draw_mask;      // bit t: target t is a draw buffer of the currently bound FBO
 } Wgl2State;
 
 static Wgl2State R;
@@ -402,6 +428,7 @@ static uint64_t g_pass_prog_verts[16];
 static const NvnTexture *g_pass_c0, *g_pass_d1;
 static uint64_t g_b_buf_calls, g_b_buf_bytes, g_b_tex_calls, g_b_tex_bytes, g_b_prog_builds;
 static uint32_t g_b_rt_changes, g_big_logs;
+static uint64_t s_tu_binds, s_tu_refs;   // texture-unit ops issued / texture refs seen (perf)
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE void wgl2_dbg_capture(int on) {
     g_cap = on ? 1 : 0;
@@ -635,6 +662,18 @@ static GLenum wgl2_map_blend_factor(uint8_t f) {
         case 0x63: return GL_CONSTANT_ALPHA;
         case 0x64: return GL_ONE_MINUS_CONSTANT_ALPHA;
         default: return GL_ONE;
+    }
+}
+
+static GLenum wgl2_map_blend_equation(uint8_t e) {
+    switch (e) {
+        case 2: return GL_FUNC_SUBTRACT;
+        case 3: return GL_FUNC_REVERSE_SUBTRACT;
+        case 4: return GL_MIN;
+        case 5: return GL_MAX;
+        case 1:
+        case 0:
+        default: return GL_FUNC_ADD;
     }
 }
 
@@ -1031,6 +1070,19 @@ static void wgl2_apply_tex_params(const NvnTexture *tex, Wgl2Tex *wt) {
     wt->params_set = true;
 }
 
+static void wgl2_tex_units_reset(void) {
+    g_gl2.tu_known = 0u;
+    g_gl2.cur_active_unit = -1;
+}
+
+static void wgl2_activate_unit(int unit) {
+    if (g_gl2.cur_active_unit != unit) {
+        glActiveTexture((GLenum)(GL_TEXTURE0 + unit));
+        s_tu_binds++;
+        g_gl2.cur_active_unit = unit;
+    }
+}
+
 static Wgl2Tex *wgl2_ensure_tex(NvnTexture *tex) {
     if (!tex) return NULL;
     Wgl2Tex *wt = (Wgl2Tex *)tex->backend;
@@ -1071,6 +1123,7 @@ static Wgl2Tex *wgl2_ensure_tex(NvnTexture *tex) {
 
     glGenTextures(1, &wt->gl_id);
     glBindTexture(wt->gl_target, wt->gl_id);
+    wgl2_tex_units_reset();
     wgl2_apply_tex_params(tex, wt);
     tex->backend = wt;
     g_gl2.st_uploads++;
@@ -1137,6 +1190,7 @@ static void wgl2_upload_tex(NvnTexture *tex, Wgl2Tex *wt) {
     bool valid_addr = (tex->addr >= GUEST_LO && tex->addr < GUEST_HI);
     uint64_t layer_size = tegra_layer_size(&tex->layout);
 
+    wgl2_tex_units_reset();
     glBindTexture(wt->gl_target, wt->gl_id);
     if (!wt->params_set) wgl2_apply_tex_params(tex, wt);
 
@@ -1315,6 +1369,61 @@ static bool wgl2_dbg_read_tex_pixel(Wgl2Tex *wt, uint32_t x, uint32_t y, float o
     return ok;
 }
 
+// F2 screenshot: read the last presented window texture and pass the pixels to the
+// page (main thread), which saves them as a PNG download.
+EMSCRIPTEN_KEEPALIVE void wgl2_take_screenshot(void) {
+    if (!g_gl2.initialized || !g_gl2.last_present_tex) return;
+    Wgl2Tex *wt = wgl2_ensure_tex(g_gl2.last_present_tex);
+    if (!wt || !wt->gl_id || wt->gl_target != GL_TEXTURE_2D) return;
+    uint32_t w = wt->width, h = wt->height;
+    if (!w || !h || w > 4096u || h > 4096u) return;
+    if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wt->gl_id, 0);
+    GLenum db = GL_COLOR_ATTACHMENT0;
+    glDrawBuffers(1, &db);
+    glReadBuffer(db);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+        if (buf) {
+            glReadPixels(0, 0, (GLint)w, (GLint)h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+            MAIN_THREAD_EM_ASM({
+                try {
+                    var ptr = $0;
+                    var w = $1;
+                    var h = $2;
+                    var src = HEAPU8.subarray(ptr, ptr + w * h * 4);
+                    var cv = document.createElement("canvas");
+                    cv.width = w; cv.height = h;
+                    var ctx = cv.getContext("2d");
+                    var img = ctx.createImageData(w, h);
+                    for (var y = 0; y < h; y++) {
+                        var sy = h - 1 - y;
+                        img.data.set(src.subarray(sy * w * 4, (sy + 1) * w * 4), y * w * 4);
+                    }
+                    ctx.putImageData(img, 0, 0);
+                    cv.toBlob(function (b) {
+                        if (!b) return;
+                        var a = document.createElement("a");
+                        a.href = URL.createObjectURL(b);
+                        var d = new Date();
+                        var p2 = function (n) { return (n < 10 ? "0" : "") + n; };
+                        a.download = "screenshot_" + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + "_" + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds()) + ".png";
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        setTimeout(function () { URL.revokeObjectURL(a.href); }, 10000);
+                    }, "image/png");
+                } catch (err) {}
+            }, (int)(uintptr_t)buf, (int)w, (int)h);
+            free(buf);
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    g_gl2.cur_fbo_valid = false;
+    R.rt_dirty = true;
+}
+
 // ============================================================================
 // FBO cache / render target binding
 // ============================================================================
@@ -1372,10 +1481,36 @@ static bool wgl2_attach_view(GLenum attachment, NvnTexture *tex, const NvnTextur
     return true;
 }
 
+// Full draw buffer set of the FBO currently bound (all its colour attachments).
+static void wgl2_fbo_all_buffers(int n) {
+    GLenum bufs[8];
+    for (int i = 0; i < n && i < 8; i++) bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
+    if (n > 0) glDrawBuffers(n, bufs);
+    if (g_gl2.cur_fbo != 0) {
+        uint8_t dm = 0u;
+        for (int i = 0; i < n && i < 8; i++) dm |= (uint8_t)(1u << i);
+        g_gl2.cur_draw_mask = dm;
+        R.rt_draw_mask = dm;
+    }
+}
+
+// Restore the normal draw buffer set of the bound FBO (all colour attachments of an FBO
+// render target, GL_BACK on the window) after a routine changed them for a clear.
+static void wgl2_rt_draw_buffers(void) {
+    if (g_gl2.cur_fbo == 0) {
+        glDrawBuffers(1, (const GLenum[]){ GL_BACK });
+        g_gl2.cur_draw_mask = 0xFu;
+        R.rt_draw_mask = 0xFu;
+        return;
+    }
+    wgl2_fbo_all_buffers(R.rt_n < 8 ? R.rt_n : 8);
+}
+
 static void wgl2_bind_current_rt(void) {
     if (!g_gl2.initialized) return;
     if (!R.rt_dirty && g_gl2.cur_fbo_valid) {
         glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.cur_fbo);
+        /* the FBO keeps its draw buffer set; draws change it as needed */
         return;
     }
     if (R.rt_n == 0 && !R.rt_depth) {
@@ -1386,6 +1521,8 @@ static void wgl2_bind_current_rt(void) {
         g_gl2.rt_h = g_gl2.canvas_h;
         R.rt_dirty = false;
         glDrawBuffers(1, (const GLenum[]){ GL_BACK });
+        g_gl2.cur_draw_mask = 0xFu;
+        R.rt_draw_mask = 0xFu;
         return;
     }
     uint64_t key = wgl2_rt_key();
@@ -1403,6 +1540,7 @@ static void wgl2_bind_current_rt(void) {
         g_gl2.rt_w = e->w;
         g_gl2.rt_h = e->h;
         R.rt_dirty = false;
+        wgl2_fbo_all_buffers(R.rt_n < 8 ? R.rt_n : 8);
         return;
     }
 
@@ -1475,6 +1613,12 @@ static void wgl2_bind_current_rt(void) {
     g_gl2.rt_w = (int)rw;
     g_gl2.rt_h = (int)rh;
     R.rt_dirty = false;
+    {
+        uint8_t dm = 0u;
+        for (int i = 0; i < R.rt_n && i < 8; i++) dm |= (uint8_t)(1u << i);
+        g_gl2.cur_draw_mask = dm;
+        R.rt_draw_mask = dm;
+    }
 }
 
 // ============================================================================
@@ -2104,61 +2248,126 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
         Wgl2Tex *rw = (Wgl2Tex *)R.rt_depth->backend;
         if (rw && rw->gl_id) rt_ids[n_rt_ids++] = rw->gl_id;
     }
+    // Phase A: resolve the textures/samplers this draw references (uploads happen here).
+    struct { int unit; Wgl2Tex *wt; GLuint smp; uint8_t is_rt; } want[32];
+    int nwant = 0;
     for (int st = 0; st < 2; st++) {
         for (int sl = 0; sl < 32; sl++) {
             int unit = (st ? 16 : 0) + sl;
-            if (unit >= g_gl2.max_tex_units) continue;
+            if (unit >= g_gl2.max_tex_units || unit >= 32) continue;
             uint64_t h = R.tex_handles[st][sl];
-            Wgl2Tex *bound = NULL;
-            if (h) {
-                uint32_t tid = (uint32_t)(h & 0xFFFFFull);
-                uint32_t sid = (uint32_t)((h >> 20) & 0xFFFull);
-                NvnTexEntry *te = NULL;
-                if (R.tex_pool && R.tex_pool->entries && (int)tid < R.tex_pool->count) {
-                    te = &((NvnTexEntry *)R.tex_pool->entries)[tid];
-                }
+            if (!h) continue;
+            s_tu_refs++;
+            uint32_t tid = (uint32_t)(h & 0xFFFFFull);
+            uint32_t sid = (uint32_t)((h >> 20) & 0xFFFull);
+            Wgl2Tex *wt = NULL;
+            if (R.tex_pool && R.tex_pool->entries && (int)tid < R.tex_pool->count) {
+                NvnTexEntry *te = &((NvnTexEntry *)R.tex_pool->entries)[tid];
                 if (te && te->tex) {
-                    Wgl2Tex *wt = wgl2_ensure_tex(te->tex);
+                    wt = wgl2_ensure_tex(te->tex);
                     if (wt) {
-                        if (wt->dirty || !wt->allocated) wgl2_upload_tex(te->tex, wt);
-                        bool is_rt = false;
-                        for (int ri = 0; ri < n_rt_ids; ri++) {
-                            if (rt_ids[ri] == wt->gl_id) { is_rt = true; break; }
-                        }
-                        glActiveTexture((GLenum)(GL_TEXTURE0 + unit));
-                        if (is_rt) {
-                            glBindTexture(wt->gl_target, 0);
-                            wgl2_log_once(13u, "sampled texture is the current render target: unit unbound to avoid a feedback loop");
-                        } else {
-                            glBindTexture(wt->gl_target, wt->gl_id);
+                        if (wt->dirty || !wt->allocated) {
+                            /* wgl2_upload_tex binds on the active unit: do it on unit 0
+                               and drop the shadow (the upload resets it too). */
+                            wgl2_activate_unit(0);
+                            wgl2_upload_tex(te->tex, wt);
                         }
                         if (te->has_view && (te->view.setmask & 8u)) {
                             // View swizzle override (bit 3): TEXTURE_SWIZZLE_* pnames are rejected
                             // by WebGL2 on Chrome, so it cannot be applied at bind time.
                             wgl2_log_once(12u, "texture view swizzle override ignored (unsupported texParameter pname)");
                         }
-                        bound = wt;
                     }
                 }
-                if (R.smp_pool && R.smp_pool->entries && (int)sid < R.smp_pool->count) {
-                    NvnSamplerDesc *sd = &((NvnSamplerDesc *)R.smp_pool->entries)[sid];
-                    Wgl2Sampler *ws = (Wgl2Sampler *)sd->backend;
-                    glBindSampler((GLuint)unit, ws ? ws->gl_id : 0);
-                } else {
-                    glBindSampler((GLuint)unit, 0);
+            }
+            GLuint smp = 0;
+            if (R.smp_pool && R.smp_pool->entries && (int)sid < R.smp_pool->count) {
+                NvnSamplerDesc *sd = &((NvnSamplerDesc *)R.smp_pool->entries)[sid];
+                Wgl2Sampler *ws = (Wgl2Sampler *)sd->backend;
+                if (ws) smp = ws->gl_id;
+            }
+            want[nwant].unit = unit;
+            want[nwant].wt = wt;
+            want[nwant].smp = smp;
+            want[nwant].is_rt = 0;
+            if (wt) {
+                for (int ri = 0; ri < n_rt_ids; ri++) {
+                    if (rt_ids[ri] == wt->gl_id) {
+                        want[nwant].is_rt = 1;
+                        wgl2_log_once(13u, "sampled texture is the current render target: unit unbound to avoid a feedback loop");
+                        break;
+                    }
                 }
-            } else {
-                /* Slot has no texture this draw: clear stale bindings on this
-                   unit, or a texture from an earlier draw (possibly the current
-                   render target) would still be sampled here. */
-                glActiveTexture((GLenum)(GL_TEXTURE0 + unit));
+            }
+            nwant++;
+        }
+    }
+
+    // Phase B: apply only what differs from the binding shadow.
+    {
+        int lim = g_gl2.max_tex_units < 32 ? g_gl2.max_tex_units : 32;
+        for (int unit = 0; unit < lim; unit++) {
+            int idx = -1;
+            for (int i = 0; i < nwant; i++) if (want[i].unit == unit) { idx = i; break; }
+            const int known = (g_gl2.tu_known >> unit) & 1u;
+            if (idx >= 0) {
+                Wgl2Tex *wt = want[idx].wt;
+                if (wt) {
+                    GLenum tgt = wt->gl_target;
+                    GLuint id = want[idx].is_rt ? 0u : wt->gl_id;
+                    if (!known || g_gl2.tu_id[unit] != id || g_gl2.tu_tgt[unit] != (id ? tgt : 0)) {
+                        wgl2_activate_unit(unit);
+                        if (known && g_gl2.tu_id[unit] != 0 && g_gl2.tu_tgt[unit] != tgt)
+                            glBindTexture(g_gl2.tu_tgt[unit], 0);
+                        glBindTexture(tgt, id);
+                        g_gl2.tu_id[unit] = id;
+                        g_gl2.tu_tgt[unit] = id ? tgt : 0;
+                    }
+                    if (!known || g_gl2.tu_smp[unit] != want[idx].smp) {
+                        wgl2_activate_unit(unit);
+                        glBindSampler((GLuint)unit, want[idx].smp);
+                        g_gl2.tu_smp[unit] = want[idx].smp;
+                    }
+                } else {
+                    /* handle set but no texture resolved: drop any stale binding */
+                    if (known && g_gl2.tu_id[unit] != 0) {
+                        wgl2_activate_unit(unit);
+                        glBindTexture(g_gl2.tu_tgt[unit], 0);
+                        g_gl2.tu_id[unit] = 0;
+                        g_gl2.tu_tgt[unit] = 0;
+                    }
+                    if (!known || g_gl2.tu_smp[unit] != want[idx].smp) {
+                        wgl2_activate_unit(unit);
+                        glBindSampler((GLuint)unit, want[idx].smp);
+                        g_gl2.tu_smp[unit] = want[idx].smp;
+                    }
+                }
+                g_gl2.tu_known |= (1u << unit);
+            } else if (!known) {
+                /* Unit state unknown: clear every target and the sampler. */
+                wgl2_activate_unit(unit);
                 glBindTexture(GL_TEXTURE_2D, 0);
                 glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
                 glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
                 glBindTexture(GL_TEXTURE_3D, 0);
                 glBindSampler((GLuint)unit, 0);
+                g_gl2.tu_id[unit] = 0; g_gl2.tu_tgt[unit] = 0; g_gl2.tu_smp[unit] = 0;
+                g_gl2.tu_known |= (1u << unit);
+            } else {
+                /* Slot has no texture this draw: clear the binding left from an
+                   earlier draw (it could be the current render target). */
+                if (g_gl2.tu_id[unit] != 0) {
+                    wgl2_activate_unit(unit);
+                    glBindTexture(g_gl2.tu_tgt[unit], 0);
+                    g_gl2.tu_id[unit] = 0;
+                    g_gl2.tu_tgt[unit] = 0;
+                }
+                if (g_gl2.tu_smp[unit] != 0) {
+                    wgl2_activate_unit(unit);
+                    glBindSampler((GLuint)unit, 0);
+                    g_gl2.tu_smp[unit] = 0;
+                }
             }
-            (void)bound;
         }
     }
 }
@@ -2386,24 +2595,77 @@ static void wgl2_apply_gl_state(void) {
         glDisable(GL_STENCIL_TEST);
     }
 
-    // Blend state (WebGL2 has one shared blend for all draw buffers -> use RT0)
-    bool blend_en = (R.color_state[0] & 1u) != 0u;
-    if (blend_en) {
-        const uint8_t *b = R.blend[0];
+    // NVN color state is per render target: ColorState[0] bit t enables blending for
+    // target t, BlendState[t] holds target t's factors and nibble t of
+    // ChannelMaskState is target t's write mask.  WebGL2 has one color mask and one
+    // blend state for all draw buffers, so:
+    //   - target with mask nibble 0 -> not drawn (GL_NONE)
+    //   - partial masks (not 0xF): the first partial target's nibble becomes the
+    //     shared glColorMask; targets with a different partial nibble are not drawn
+    //   - blending: on if any drawn target blends, using the first blending target's
+    //     state; in an MRT draw where some targets blend and others do not, the
+    //     targets that differ from target 0 are not drawn (logged once)
+    // Window / single render target draws use target 0's blend enable and state.
+    const uint32_t cs0 = R.color_state[0];
+    const int nrt = (g_gl2.cur_fbo != 0 && R.rt_n > 1 && R.rt_n <= 8) ? R.rt_n : 0;
+    uint32_t cms[8];
+    for (int i = 0; i < 8; i++) cms[i] = 0xFu;
+    int mask_src = -1;
+    uint32_t cm = R.channel_mask & 0xFu;
+    uint8_t skip_mask = 0u;
+    if (nrt > 0) {
+        const uint32_t be_all = (1u << nrt) - 1u;
+        const uint32_t be = cs0 & be_all;
+        for (int i = 0; i < nrt; i++) {
+            cms[i] = (R.channel_mask >> (4 * i)) & 0xFu;
+            if (cms[i] != 0u && cms[i] != 0xFu) {
+                if (mask_src < 0) { mask_src = i; cm = cms[i]; }
+                else if (cms[i] != cm) skip_mask |= (uint8_t)(1u << i);
+            }
+        }
+        if (be != 0u && be != be_all) {
+            uint8_t bad = 0u;
+            for (int i = 0; i < nrt; i++) {
+                if (((cs0 >> i) & 1u) != (cs0 & 1u)) bad |= (uint8_t)(1u << i);
+            }
+            skip_mask |= bad;
+            wgl2_log_once(14u, "MRT: targets need different blend enable; some are skipped (WebGL2)");
+        }
+    }
+    uint8_t draw_mask = 0u;
+    for (int i = 0; i < nrt; i++) {
+        if (cms[i] != 0u && !(skip_mask & (1u << i))) draw_mask |= (uint8_t)(1u << i);
+    }
+    const uint8_t blend_mask = (nrt > 0) ? (uint8_t)((cs0 & 0xFFu) & draw_mask)
+                                         : (uint8_t)((cs0 & 1u) ? 1u : 0u);
+    glBlendColor(R.blend_color[0], R.blend_color[1], R.blend_color[2], R.blend_color[3]);
+    if (blend_mask != 0u) {
+        int src = 0;
+        while (src < 7 && !(blend_mask & (1u << src))) src++;
+        const uint8_t *bt = R.blend[src];
         glEnable(GL_BLEND);
-        glBlendFuncSeparate(wgl2_map_blend_factor(b[1]), wgl2_map_blend_factor(b[2]),
-                            wgl2_map_blend_factor(b[3]), wgl2_map_blend_factor(b[4]));
-        glBlendEquationSeparate(wgl2_map_blend_op(b[5]), wgl2_map_blend_op(b[6]));
+        glBlendFuncSeparate(wgl2_map_blend_factor(bt[1]), wgl2_map_blend_factor(bt[2]),
+                            wgl2_map_blend_factor(bt[3]), wgl2_map_blend_factor(bt[4]));
+        glBlendEquationSeparate(wgl2_map_blend_equation(bt[5]), wgl2_map_blend_equation(bt[6]));
     } else {
         glDisable(GL_BLEND);
     }
-    glBlendColor(R.blend_color[0], R.blend_color[1], R.blend_color[2], R.blend_color[3]);
-
-    // Color mask (channel_mask nibble for RT0: bit0=R,1=G,2=B,3=A)
-    uint32_t cm = R.channel_mask & 0xFu;
     glColorMask((cm & 1u) ? GL_TRUE : GL_FALSE, (cm & 2u) ? GL_TRUE : GL_FALSE,
                 (cm & 4u) ? GL_TRUE : GL_FALSE, (cm & 8u) ? GL_TRUE : GL_FALSE);
-
+    if (nrt > 0) {
+        GLenum bufs[8];
+        uint8_t dm = 0u;
+        for (int i = 0; i < nrt; i++) {
+            const bool on = (draw_mask & (1u << i)) != 0u;
+            if (on) dm |= (uint8_t)(1u << i);
+            bufs[i] = on ? (GLenum)(GL_COLOR_ATTACHMENT0 + i) : GL_NONE;
+        }
+        if (dm != R.rt_draw_mask || g_gl2.cur_draw_mask != dm) {
+            glDrawBuffers(nrt, bufs);
+            g_gl2.cur_draw_mask = dm;
+            R.rt_draw_mask = dm;
+        }
+    }
     // Cull / front face / polygon offset
     uint8_t cull = R.poly_state[0];
     if (cull != 0u) {
@@ -2412,7 +2674,7 @@ static void wgl2_apply_gl_state(void) {
     } else {
         glDisable(GL_CULL_FACE);
     }
-    bool front_ccw = (R.poly_state[1] != 0u) != yflip;
+    bool front_ccw = (R.poly_state[1] != 0u);
     glFrontFace(front_ccw ? GL_CCW : GL_CW);
     bool po = (R.poly_state[3] & 4u) != 0u; // fill mode offset bit
     if (po) {
@@ -2790,10 +3052,10 @@ static void wgl2_clear_color(const CmdRec *r) {
             glDepthMask(GL_FALSE);
             glClear(GL_COLOR_BUFFER_BIT);
             glDepthMask(GL_TRUE);
-            // restore draw buffers for all colour targets
-            GLenum bufs[8];
-            for (int i = 0; i < R.rt_n && i < 8; i++) bufs[i] = (GLenum)(GL_COLOR_ATTACHMENT0 + i);
-            if (R.rt_n > 0) glDrawBuffers(R.rt_n, bufs);
+            // restore draw buffers for all colour targets (the texture handlers below
+            // handed the buffer state to the draw pipeline: every attachment is active
+            // again until the next wgl2_apply_gl_state)
+            wgl2_rt_draw_buffers();
             uint32_t full = R.channel_mask & 0xFu;
             glColorMask((full & 1u) ? GL_TRUE : GL_FALSE, (full & 2u) ? GL_TRUE : GL_FALSE,
                         (full & 4u) ? GL_TRUE : GL_FALSE, (full & 8u) ? GL_TRUE : GL_FALSE);
@@ -2977,6 +3239,7 @@ static void wgl2_copy_b2t(const CmdRec *r) {
     uint64_t src_addr = r->x[0];
     uint8_t *tmp = (uint8_t *)malloc(tight_row * (size_t)hb);
     if (!tmp) return;
+    wgl2_tex_units_reset();
     glBindTexture(wt->gl_target, wt->gl_id);
     for (uint32_t d = 0; d < depth; d++) {
         uint64_t slice_src = src_addr + (uint64_t)d * img_stride;
@@ -3120,6 +3383,7 @@ static void wgl2_downsample(const CmdRec *r) {
 void backend_init(void) {
     memset(&g_gl2, 0, sizeof g_gl2);
     memset(&R, 0, sizeof R);
+    g_gl2.cur_active_unit = -1;
     g_gl2.t0_ns = wiiu_time_ns();
     g_gl2.fence_seq = 1u;
     g_gl2.swap_interval = 1;
@@ -3180,6 +3444,7 @@ void backend_init(void) {
     g_gl2.has_astc      = emscripten_webgl_enable_extension(g_gl2.ctx, "WEBGL_compressed_texture_astc") != 0;
     g_gl2.has_rgtc      = emscripten_webgl_enable_extension(g_gl2.ctx, "EXT_texture_compression_rgtc") != 0;
     g_gl2.has_aniso     = emscripten_webgl_enable_extension(g_gl2.ctx, "EXT_texture_filter_anisotropic") != 0;
+    g_gl2.present_period_ms = 1000.0 / 60.0;
 
     GLint max_units = 0, max_ubo_bind = 0;
     glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &max_units);
@@ -3893,6 +4158,7 @@ void backend_execute_batch(const uint64_t *handles, int count) {
 
 void backend_present(NvnTexture *tex, const int crop[4]) {
     (void)crop;
+    g_gl2.last_present_tex = tex;
     if (nvn_frame_graph_active()) {
         nvn_frame_graph_present(tex);
     }
@@ -3963,6 +4229,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         }
         if (wt && wt->gl_id && g_gl2.present_prog) {
             if (wt->dirty || !wt->allocated) wgl2_upload_tex(tex, wt);
+            wgl2_tex_units_reset();
             glUseProgram(g_gl2.present_prog);
             glActiveTexture(GL_TEXTURE0);
             glBindSampler(0, 0);
@@ -3988,10 +4255,51 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
 #if defined(__EMSCRIPTEN__)
         /* OFFSCREEN_FRAMEBUFFER proxied mode: blit the offscreen back buffer to
            the visible page canvas (no-op/unsupported in other modes). */
-        emscripten_webgl_commit_frame();
+        {
+            double ct0 = emscripten_get_now();
+            emscripten_webgl_commit_frame();
+            g_gl2.perf_commit_ms = emscripten_get_now() - ct0;
+        }
 #endif
     }
 
+    /* Wall-clock frame limiter: the NVN acquire/present path never blocks, so a
+       fast machine presents far above 60 Hz and anything paced by present rate
+       runs fast.  Wait on the calling (guest) thread until the next 60 Hz slot;
+       never wait when a frame is already late.  */
+    {
+        const double now_ms = emscripten_get_now();
+        if (g_gl2.last_present_ms > 0.0 && g_gl2.present_period_ms > 0.0) {
+            const double due = g_gl2.last_present_ms + g_gl2.present_period_ms;
+            if (now_ms < due) {
+                const double wait = due - now_ms;
+                if (wait > 1.0) {
+                    struct timespec ts;
+                    ts.tv_sec = (time_t)(wait / 1000.0);
+                    ts.tv_nsec = (long)((wait - (double)ts.tv_sec * 1000.0) * 1e6);
+                    if (ts.tv_nsec < 0) ts.tv_nsec = 0;
+                    if (ts.tv_nsec > 999999999L) ts.tv_nsec = 999999999L;
+                    nanosleep(&ts, NULL);
+                }
+                while (emscripten_get_now() < due) { /* sub-ms remainder: short spin */ }
+            }
+        }
+        g_gl2.last_present_ms = emscripten_get_now();
+    }
+    if (g_gl2.initialized) {
+        double pnow = emscripten_get_now();
+        double pdt = g_gl2.perf_last_ms > 0.0 ? pnow - g_gl2.perf_last_ms : 0.0;
+        g_gl2.perf_last_ms = pnow;
+        g_gl2.perf_frames++;
+        if ((g_gl2.perf_frames % 30u) == 0u) {
+            uint64_t dn = g_gl2.st_draws;
+            LOG("[gl2perf] f=%u frame_ms=%.1f commit_ms=%.1f draws=%u tu_ops=%.1f tu_refs=%.1f\n",
+                g_gl2.perf_frames, pdt, g_gl2.perf_commit_ms, (unsigned)((dn - g_gl2.perf_last_draws) / 30u),
+                (double)s_tu_binds / 30.0, (double)s_tu_refs / 30.0);
+            g_gl2.perf_last_draws = dn;
+            s_tu_binds = 0; s_tu_refs = 0;
+        }
+    }
     extern void vi_notify_vsync(void);
     uint32_t f = __atomic_add_fetch(&g_gl2.frame_num, 1u, __ATOMIC_RELAXED);
     acnh_render_trace_frame(g_nvn_last_frame_draws);
@@ -4014,6 +4322,7 @@ void backend_texture_destroyed(NvnTexture *tex) {
     Wgl2Tex *wt = (Wgl2Tex *)tex->backend;
     if (wt) {
         if (g_gl2.initialized && wt->gl_id) glDeleteTextures(1, &wt->gl_id);
+        wgl2_tex_units_reset();
         free(wt);
     }
     tex->backend = NULL;

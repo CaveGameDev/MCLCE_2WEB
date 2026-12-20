@@ -286,6 +286,12 @@
         stage.requestFullscreen().catch(function () {});
       }
     },
+    screenshot: function () {
+      if (window.Module && typeof window.Module._wgl2_take_screenshot === 'function') {
+        try { window.Module._wgl2_take_screenshot(); return true; } catch (e) {}
+      }
+      return false;
+    },
   };
 
   // ---------------------------------------------------------------------------
@@ -359,28 +365,28 @@
   // Assignments live in localStorage (mc_keybinds_v1) and are applied with
   // MCInput.setKeyMap() as soon as the input bridge is loaded.
   // ---------------------------------------------------------------------------
-  var KEYBINDS_STORE = 'mc_keybinds_v1';
+  var KEYBINDS_STORE = 'mc_keybinds_v2';
   var KEY_ACTIONS = [
-    { id: 'forward',    label: 'Move forward',                def: 'KeyW',       desc: { axis: 'ly', dir: 1 } },
-    { id: 'back',       label: 'Move back',                   def: 'KeyS',       desc: { axis: 'ly', dir: -1 } },
-    { id: 'left',       label: 'Strafe left',                 def: 'KeyA',       desc: { axis: 'lx', dir: -1 } },
-    { id: 'right',      label: 'Strafe right',                def: 'KeyD',       desc: { axis: 'lx', dir: 1 } },
-    { id: 'jump',       label: 'Button A (jump / select)',    def: 'Space',      desc: { btn: 'A' } },
-    { id: 'cancel',     label: 'Button B (back / cancel)',    def: 'Backspace',  desc: { btn: 'B' } },
-    { id: 'use',        label: 'Button X (use / inventory)',  def: 'KeyE',       desc: { btn: 'X' } },
-    { id: 'drop',       label: 'Button Y (drop)',             def: 'KeyF',       desc: { btn: 'Y' } },
-    { id: 'dpad-up',    label: 'D-pad up',                    def: 'ArrowUp',    desc: { btn: 'UP' } },
-    { id: 'dpad-down',  label: 'D-pad down',                  def: 'ArrowDown',  desc: { btn: 'DOWN' } },
-    { id: 'dpad-left',  label: 'D-pad left',                  def: 'ArrowLeft',  desc: { btn: 'LEFT' } },
-    { id: 'dpad-right', label: 'D-pad right',                 def: 'ArrowRight', desc: { btn: 'RIGHT' } },
-    { id: 'l',          label: 'Shoulder button L',           def: 'KeyQ',       desc: { btn: 'L' } },
-    { id: 'r',          label: 'Shoulder button R',           def: 'KeyR',       desc: { btn: 'R' } },
-    { id: 'zl',         label: 'Trigger ZL',                  def: 'ShiftLeft',  desc: { btn: 'ZL' } },
-    { id: 'zr',         label: 'Trigger ZR',                  def: 'ShiftRight', desc: { btn: 'ZR' } },
-    { id: 'plus',       label: 'Plus (pause menu)',           def: 'Escape',     desc: { btn: 'PLUS' } },
-    { id: 'minus',      label: 'Minus (map)',                 def: 'Tab',        desc: { btn: 'MINUS' } },
-    { id: 'stick-l',    label: 'Left stick click',            def: 'KeyV',       desc: { btn: 'LSTICK' } },
-    { id: 'stick-r',    label: 'Right stick click',           def: 'KeyC',       desc: { btn: 'RSTICK' } }
+    { id: 'forward',    label: 'Move forward (W)',                                   def: 'KeyW',       desc: { axis: 'ly', dir: 1 } },
+    { id: 'back',       label: 'Move back (S)',                                      def: 'KeyS',       desc: { axis: 'ly', dir: -1 } },
+    { id: 'left',       label: 'Strafe left (A)',                                    def: 'KeyA',       desc: { axis: 'lx', dir: -1 } },
+    { id: 'right',      label: 'Strafe right (D)',                                   def: 'KeyD',       desc: { axis: 'lx', dir: 1 } },
+    { id: 'jump',       label: 'Jump / fly up / confirm (Switch A)',                 def: 'Space',      desc: { btn: 'A' } },
+    { id: 'sprint',     label: 'Sprint: hold W, then press this (+ double-tap W)',   def: 'ControlLeft', desc: { sprint: true } },
+    { id: 'sneak',      label: 'Sneak / descend / dismount (Switch right stick click)', def: 'ShiftLeft', desc: { btn: 'RSTICK' } },
+    { id: 'drop',       label: 'Drop selected item (Switch B)',                      def: 'KeyQ',       desc: { btn: 'B' } },
+    { id: 'cancel',     label: 'Back / cancel (Switch B)',                           def: 'Backspace',  desc: { btn: 'B' } },
+    { id: 'inventory',  label: 'Inventory (Switch X)',                               def: 'KeyE',       desc: { btn: 'X' } },
+    { id: 'crafting',   label: 'Crafting (Switch Y)',                                def: 'KeyC',       desc: { btn: 'Y' } },
+    { id: 'dpad-up',    label: 'D-pad up',                                           def: 'ArrowUp',    desc: { btn: 'UP' } },
+    { id: 'dpad-down',  label: 'D-pad down',                                         def: 'ArrowDown',  desc: { btn: 'DOWN' } },
+    { id: 'dpad-left',  label: 'D-pad left',                                         def: 'ArrowLeft',  desc: { btn: 'LEFT' } },
+    { id: 'dpad-right', label: 'D-pad right',                                        def: 'ArrowRight', desc: { btn: 'RIGHT' } },
+    { id: 'plus',       label: 'Pause / menu (Switch Plus)',                         def: 'Escape',     desc: { btn: 'PLUS' } },
+    { id: 'minus',      label: 'Player list (Switch Minus)',                         def: 'Tab',        desc: { btn: 'MINUS' } },
+    { id: 'l',          label: 'Shoulder L: hotbar previous / menu tab left',       def: 'KeyZ',       desc: { btn: 'L' } },
+    { id: 'r',          label: 'Shoulder R: hotbar next / menu tab right',           def: 'KeyR',       desc: { btn: 'R' } },
+    { id: 'camera',     label: 'Camera perspective (Switch left stick click)',       def: 'F5',         desc: { btn: 'LSTICK' } }
   ];
   var keyAssign = {};        // action id -> KeyboardEvent.code
   var keyCapturing = null;   // action id that waits for the next key press
@@ -457,7 +463,9 @@
       var code = keyCodeForAction(a.id);
       if (!code) continue;
       var d = a.desc;
-      if (d.btn !== undefined) {
+      if (d.sprint) {
+        map[code] = { sprint: true };
+      } else if (d.btn !== undefined) {
         if (B[d.btn] === undefined) continue;
         map[code] = { btn: B[d.btn] };
       } else {

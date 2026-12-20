@@ -4,21 +4,30 @@
 // C side: web_target/runtime/mc_input.c polls window.MCInput.get() via EM_JS
 // once per input poll and mirrors the state into guest shared memory.
 //
-// Default keyboard map (remap with MCInput.setKeyMap({...})):
-//   W/A/S/D        left stick
-//   Arrow keys     D-pad
-//   Space          A (jump / confirm)
-//   Backspace      B (back)
-//   E              X (inventory)
-//   F              Y (drop)
-//   Q / R          L / R
-//   ShiftLeft      ZL
-//   ShiftRight     ZR
-//   Escape         Plus (pause / menu)
-//   Tab            Minus
-//   C / V          right / left stick click
-//   Q / R          L / R (also cycle the hotbar left / right)
-//   Digit1..9      select hotbar slot 1..9 (Numpad1..9 too)
+// Default keyboard / mouse map (remap with MCInput.setKeyMap({...})); the shell
+// keybind panel (shell/ui.js) overrides it at page load:
+//   W/A/S/D        move (left stick)
+//   Space          Switch A: jump / swim up / fly up / confirm
+//   Left Shift     Switch right-stick click: sneak / descend / dismount
+//   Left Ctrl      sprint: hold W, then press Ctrl (quick forward push)
+//                  double-tap W does the same (two quick forward pushes)
+//   double-tap Space  Creative flight toggle (the game's own double-tap A)
+//   Q / Backspace  Switch B: drop item / back / cancel
+//   E              Switch X: inventory
+//   C              Switch Y: crafting
+//   Arrow keys     D-pad (menu navigation)
+//   Escape         Switch Plus: pause menu.  Esc while the pointer is locked
+//                  releases the mouse and sends one pause press; Esc again
+//                  with the pointer free sends the pause press (Back to Game)
+//                  and locks the pointer when no click happened in between
+//   Tab            Switch Minus: player list
+//   Z / R          shoulder L / R: cycle the hotbar, switch menu tabs
+//   F5             Switch left-stick click: camera perspective
+//   F1             swallowed (this Switch edition has no HUD toggle)
+//   F2             browser screenshot of the last presented frame (PNG download)
+//   F11            fullscreen
+//   (T chat, / commands, L advancements and P social have no Switch Edition
+//    equivalent, so they are not mapped.)
 //
 // Hotbar:
 //   The game reads only controller buttons (L = cycle left, R = cycle right).
@@ -27,13 +36,17 @@
 //   game controller sample) plays them back as press/release edges.
 //
 // Mouse:
-//   - Click the game canvas to lock the pointer. While locked: movement drives
-//     the right stick (camera), left button = ZR, right button = ZL,
-//     middle button = right-stick click, wheel = cycle hotbar (down = next
-//     slot, up = previous slot).
-//   - Press Esc to release the pointer. While unlocked, drag on the canvas to
-//     emulate the Switch touch screen (touch_down + 1280x720 coordinates).
-//     Double-click the canvas (or call MCInput.requestLock()) to lock again.
+//   - A click on the game canvas only sends a Switch touch tap at that point.
+//     It never grabs the pointer, so every menu stays clickable with the
+//     cursor.
+//   - The pointer is locked again by Esc in the pause menu (Back to Game) or
+//     by MCInput.requestLock().  setLockOnClick(true) also locks on a click
+//     (the click still taps).
+//   - While locked: movement drives the right stick (camera), left button = ZR
+//     (attack / mine), right button = ZL (use / place), wheel = cycle the
+//     hotbar (down = next slot, up = previous slot).
+//   - Press Esc to release the pointer; the release sends one pause press
+//     (menu).
 //
 // Gamepad: first connected pad using the W3C "standard" mapping (A/B/X/Y,
 // bumpers, triggers, start/back, stick clicks, D-pad, both sticks).
@@ -63,24 +76,26 @@
     ArrowDown: { btn: BUTTONS.DOWN },
     ArrowLeft: { btn: BUTTONS.LEFT },
     ArrowRight: { btn: BUTTONS.RIGHT },
-    Space: { btn: BUTTONS.A },
-    Backspace: { btn: BUTTONS.B },
-    KeyE: { btn: BUTTONS.X },
-    KeyF: { btn: BUTTONS.Y },
-    KeyQ: { btn: BUTTONS.L },
-    KeyR: { btn: BUTTONS.R },
-    ShiftLeft: { btn: BUTTONS.ZL },
-    ShiftRight: { btn: BUTTONS.ZR },
-    Escape: { btn: BUTTONS.PLUS },
-    Tab: { btn: BUTTONS.MINUS },
-    KeyC: { btn: BUTTONS.RSTICK },
-    KeyV: { btn: BUTTONS.LSTICK }
+    Space: { btn: BUTTONS.A },            // jump / swim up / fly up / confirm
+    ControlLeft: { sprint: true },        // sprint: hold W, then press Ctrl
+    ControlRight: { sprint: true },
+    ShiftLeft: { btn: BUTTONS.RSTICK },   // sneak / descend / dismount
+    KeyQ: { btn: BUTTONS.B },             // drop item
+    Backspace: { btn: BUTTONS.B },        // back / cancel
+    KeyE: { btn: BUTTONS.X },             // inventory
+    KeyC: { btn: BUTTONS.Y },             // crafting
+    Escape: { btn: BUTTONS.PLUS },        // pause / menu
+    Tab: { btn: BUTTONS.MINUS },          // player list
+    KeyZ: { btn: BUTTONS.L },             // shoulder L: hotbar previous / menu tab left
+    KeyR: { btn: BUTTONS.R },             // shoulder R: hotbar next / menu tab right
+    F5: { btn: BUTTONS.LSTICK }           // camera perspective
   };
 
   // ---- configuration / state -----------------------------------------------
   var enabled = true;
   var useGamepad = true;
-  var lockOnClick = true;
+  var lockOnClick = false;        // true: a click on the canvas also locks the pointer (and still taps)
+  var lastOut = null;             // last state object handed to the C side (keeps the release position)
   var deadzone = 0.15;
   var keyMap = {};
   for (var k in DEFAULT_KEY_MAP) keyMap[k] = DEFAULT_KEY_MAP[k];
@@ -95,6 +110,13 @@
   var pointerLocked = false;
   var unlockedByUser = false;  // true after Esc released the pointer lock
   var lockPending = false;
+  var lockSelfExit = false;    // exitLock() was called by us (not the user)
+  var escPulse = 0;            // Esc keydown already queued the pause press
+  var escCanRelock = false;    // Esc unlocked the pointer and no tap followed: next Esc = Back to Game + lock
+  var pulseBtn = -1;           // synthetic one-shot button pulse
+  var pulseUntil = 0;
+  var fwdGapUntil = 0;         // forward axis forced to 0 until this time
+  var lastFwdDown = 0;         // last forward key press (double tap = sprint)
 
   // Mouse-look -> right stick.
   var lookPendX = 0, lookPendY = 0;
@@ -183,22 +205,31 @@
     }
     if (lockPending) return true;
     lockPending = true;
+    var settle = function () { lockPending = false; };
     try {
       var p = c.requestPointerLock();
+      // The promise (where supported) rejects when the lock is refused (e.g. no
+      // user gesture); a refusal is not a release by the user, so unlockedByUser
+      // stays as it is: clicks keep tapping.
       if (p && typeof p.then === 'function') {
-        p.then(function () { lockPending = false; }, function () { lockPending = false; unlockedByUser = true; });
+        p.then(settle, settle);
       } else {
-        lockPending = false;
+        settle();
       }
       return true;
     } catch (err) {
-      lockPending = false;
-      unlockedByUser = true;
+      settle();
       return false;
     }
   }
 
+  function pulsePlus() {
+    pulseBtn = BUTTONS.PLUS;
+    pulseUntil = nowMs() + 250;
+  }
+
   function exitLock() {
+    lockSelfExit = true;
     if (typeof document !== 'undefined' && typeof document.exitPointerLock === 'function') {
       try { document.exitPointerLock(); } catch (err) { /* ignore */ }
     }
@@ -210,6 +241,9 @@
     lockPending = false;
     if (pointerLocked) {
       unlockedByUser = false;
+      lockSelfExit = false;
+      escPulse = 0;
+      escCanRelock = false;
     } else {
       // Released by the user (Esc) or by the page: unlocked mouse drags = touch.
       unlockedByUser = true;
@@ -218,6 +252,15 @@
       lookPendY = 0;
       lookUntil = 0;
       if (touchSource === 'mouse' || mouseDragTouch) clearTouch();
+      if (pressed['Escape']) { delete pressed['Escape']; setKeyBit('Escape', false); }
+      if (!lockSelfExit && !escPulse && (typeof document === 'undefined' || !document.hidden)) {
+        // Released without our Esc keydown (browser side): send one pause press
+        // and arm the "Back to Game" relock.
+        pulsePlus();
+        escCanRelock = true;
+      }
+      lockSelfExit = false;
+      escPulse = 0;
     }
   }
 
@@ -282,17 +325,91 @@
     keyBits.mods = ((e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0)) >>> 0;
   }
 
+  function isForwardHeld() {
+    for (var c in pressed) {
+      if (!pressed[c]) continue;
+      var mm = keyMap[c];
+      if (mm && mm.axis === 'ly' && mm.dir > 0) return true;
+    }
+    return false;
+  }
+
   function onKeyDown(e) {
     if (!enabled) return;
     if (isTypingTarget(e.target)) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;  // keep browser shortcuts working
     var code = e.code || '';
     if (!code) return;
+    // Sprint modifier (Left / Right Ctrl).  Ctrl+W is a browser shortcut that
+    // closes the tab, so Ctrl is only read as the sprint key when the forward
+    // key is already down: hold W, then press Ctrl.
+    if (code === 'ControlLeft' || code === 'ControlRight') {
+      if (e.preventDefault) e.preventDefault();
+      if (!pressed[code]) {
+        pressed[code] = true;
+        setKeyBit(code, true);
+        var mS = keyMap[code];
+        if ((mS && mS.sprint) || (!mS && !e.altKey && !e.metaKey)) {
+          if (isForwardHeld()) fwdGapUntil = nowMs() + 220;
+        }
+      }
+      updateMods(e);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) {
+      // keep browser shortcuts working; swallow the auto-repeat of a held key
+      if (pressed[code] && e.preventDefault) e.preventDefault();
+      return;
+    }
     updateMods(e);
+    if (code === 'F1' || code === 'F2' || code === 'F11') {
+      if (e.preventDefault) e.preventDefault();
+      if (!pressed[code]) {
+        if (code === 'F2' && root.MCShell && typeof root.MCShell.screenshot === 'function') root.MCShell.screenshot();
+        if (code === 'F11' && root.MCShell && typeof root.MCShell.requestFullscreen === 'function') root.MCShell.requestFullscreen();
+      }
+      pressed[code] = true;
+      setKeyBit(code, true);
+      return;
+    }
+    if (code === 'Escape' && pointerLocked) {
+      // Esc releases the pointer lock (the browser does that): one pause press.
+      // A held Esc (auto-repeat) must not send more presses.
+      if (e.preventDefault) e.preventDefault();
+      if (e.repeat) return;
+      pressed[code] = true;
+      escPulse = 1;
+      escCanRelock = true;
+      pulsePlus();
+      return;
+    }
+    if (code === 'Escape' && !pointerLocked) {
+      // Free cursor: Esc is "Back to Game" from the pause menu.  It sends one
+      // pause press (closes the menu) and locks the pointer again, but only when
+      // the menu was opened by Esc and no click happened since: a click inside
+      // the game menus never locks the pointer.
+      if (e.preventDefault) e.preventDefault();
+      if (e.repeat) return;
+      if (!pressed[code]) {
+        pressed[code] = true;
+        setKeyBit(code, true);
+        pulsePlus();
+        if (escCanRelock) {
+          escCanRelock = false;
+          requestLock();
+        }
+      }
+      return;
+    }
     if (!pressed[code]) {
       pressed[code] = true;
       setKeyBit(code, true);
       onKeyFirstPress(code);
+      var mm = keyMap[code];
+      if (mm && mm.axis === 'ly' && mm.dir > 0) {
+        var tnow = nowMs();
+        if (tnow - lastFwdDown < 350) fwdGapUntil = tnow + 90;  // double tap W = quick push (sprint)
+        lastFwdDown = tnow;
+      }
     }
     if (keyMap[code] || code === 'Space' || code === 'Tab' || code.indexOf('Arrow') === 0) {
       if (e.preventDefault) e.preventDefault();
@@ -324,6 +441,8 @@
   }
 
   function clearTouch() {
+    // touchX / touchY stay at the last position: a poll right after the release
+    // sees touch_down = 0 with the release position (End event coordinates).
     touchDown = false;
     touchSource = null;
     activeTouchId = null;
@@ -346,14 +465,14 @@
     if (!pointerLocked) {
       if (!isCanvasTarget(e.target)) return;
       if (e.button === 0) {
-        if (lockOnClick && !unlockedByUser) {
-          requestLock();
-        } else {
-          touchSource = 'mouse';
-          mouseDragTouch = true;
-          touchDown = true;
-          setTouchClientXY(e);
-        }
+        // A click on the game only taps (touch) the game.  It never grabs the
+        // mouse: menus need the cursor.  The pointer locks again on Esc from
+        // the pause menu (Back to Game) or with MCInput.requestLock().
+        escCanRelock = false;
+        if (lockOnClick) requestLock();
+        mouseDragTouch = true;
+        touchDown = true;
+        setTouchClientXY(e);
       } else if (e.button === 2) {
         mouseBtns |= 2;
       } else if (e.button === 1) {
@@ -394,7 +513,11 @@
     if (e.button === 0) mouseBtns &= ~1;
     else if (e.button === 2) mouseBtns &= ~2;
     else if (e.button === 1) mouseBtns &= ~4;
-    if (mouseDragTouch && touchSource === 'mouse' && e.button === 0) clearTouch();
+    if (mouseDragTouch && touchSource === 'mouse' && e.button === 0) {
+      // A click that never moved is a tap; a drag ends where the pointer is.
+      setTouchClientXY(e);
+      clearTouch();
+    }
   }
 
   function onWheel(e) {
@@ -423,8 +546,9 @@
     if (!enabled) return;
     if (pointerLocked) return;
     if (!isCanvasTarget(e.target)) return;
-    // Double-click re-captures the mouse after Esc released the pointer lock.
-    if (lockOnClick && unlockedByUser) requestLock();
+    // Pointer lock is never taken by a double-click: only Esc from the pause
+    // menu (Back to Game) or MCInput.requestLock() lock it.
+    void e;
   }
 
   function onBlur() {
@@ -562,9 +686,10 @@
       if (!pressed[code]) continue;
       var m = keyMap[code];
       if (!m) continue;
+      if (m.sprint) continue;
       if (m.btn !== undefined) addBtn(m.btn);
       else if (m.axis === 'lx') lx += m.dir;
-      else if (m.axis === 'ly') ly += m.dir;
+      else if (m.axis === 'ly') { if (m.dir > 0 && t < fwdGapUntil) continue; ly += m.dir; }
       else if (m.axis === 'rx') rx += m.dir;
       else if (m.axis === 'ry') ry += m.dir;
     }
@@ -577,23 +702,25 @@
     rx += gp.rx;
     ry += gp.ry;
 
-    // Mouse buttons (while pointer-locked or right/middle click).
+    // Mouse buttons: left = ZR (attack / mine), right = ZL (use / place).
+    // The middle button (pick block) has no Switch Edition equivalent.
     if (mouseBtns & 1) addBtn(BUTTONS.ZR);
     if (mouseBtns & 2) addBtn(BUTTONS.ZL);
-    if (mouseBtns & 4) addBtn(BUTTONS.RSTICK);
+    if (pulseBtn >= 0 && t < pulseUntil) addBtn(pulseBtn);
 
-    // Mouse look -> right stick with a short decaying impulse (~90 ms).
+    // Mouse look -> right stick with a short decaying impulse (~120 ms).
+    // 420 counts per pixel of mouse movement; a fast flick saturates the stick.
     var mdx = Math.round(lookPendX);
     var mdy = Math.round(lookPendY);
     if (lookPendX !== 0 || lookPendY !== 0) {
-      lookRx = clamp(lookPendX * 140, -32767, 32767);
-      lookRy = clamp(-lookPendY * 140, -32767, 32767);
-      lookUntil = t + 90;
+      lookRx = clamp(lookPendX * 420, -32767, 32767);
+      lookRy = clamp(-lookPendY * 420, -32767, 32767);
+      lookUntil = t + 120;
       lookPendX = 0;
       lookPendY = 0;
     }
     if (t < lookUntil) {
-      var f = (lookUntil - t) / 90;
+      var f = (lookUntil - t) / 120;
       if (f < 0) f = 0;
       rx += (lookRx / 32767) * f;
       ry += (lookRy / 32767) * f;
@@ -610,8 +737,10 @@
       rx: Math.round(clamp(rx, -1, 1) * 32767),
       ry: Math.round(clamp(ry, -1, 1) * 32767),
       touch_down: touchDown ? 1 : 0,
-      touch_x: touchDown ? (touchX | 0) : 0,
-      touch_y: touchDown ? (touchY | 0) : 0,
+      // Leave the hover/cursor position alone while no touch is active: a tap ends
+      // with touch_down = 0 at the release position, and no phantom 0,0 sample.
+      touch_x: touchDown ? (touchX | 0) : (lastOut ? lastOut.touch_x : 0),
+      touch_y: touchDown ? (touchY | 0) : (lastOut ? lastOut.touch_y : 0),
       keyboard_lo: keyBits.lo >>> 0,
       keyboard_hi: keyBits.hi >>> 0,
       keyboard_mods: keyBits.mods >>> 0,
@@ -642,6 +771,7 @@
       }
     }
 
+    lastOut = st;
     writeShared(st);
     return st;
   }
