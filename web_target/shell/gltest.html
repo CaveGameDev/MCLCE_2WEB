@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MCGL WebGL2 self-test</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 16px; background: #0d1117; color: #e6edf3; }
+    h1 { font-size: 18px; margin: 0 0 10px; }
+    .wrap { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+    #mc-canvas { width: min(100%, 640px); aspect-ratio: 16 / 9; background: #05070c; border: 1px solid #30363d; border-radius: 8px; display: block; }
+    #panel { min-width: 300px; max-width: 560px; flex: 1 1 320px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    #summary { padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; background: #161b22; border: 1px solid #30363d; white-space: pre-wrap; }
+    .pass { color: #3fb950; }
+    .fail { color: #f85149; }
+    .info { color: #8b949e; }
+    #log { white-space: pre-wrap; word-break: break-word; }
+    button { margin-top: 8px; padding: 4px 10px; background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 6px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1>MCGL WebGL2 self-test</h1>
+  <div class="wrap">
+    <canvas id="mc-canvas" width="640" height="360" tabindex="0"></canvas>
+    <div id="panel">
+      <div id="summary">Running tests...</div>
+      <div id="log"></div>
+      <button id="rerun" type="button">Re-run tests</button>
+    </div>
+  </div>
+
+  <script src="../web/gl_helpers.js"></script>
+  <script src="../web/mc_gl.js"></script>
+  <script>
+  (function () {
+    'use strict';
+    var results = [];
+    var logEl = document.getElementById('log');
+    var summaryEl = document.getElementById('summary');
+    var canvas = document.getElementById('mc-canvas');
+    var anim = { raf: 0, prog: 0, vao: 0, vbo: 0, uTint: 0, t0: 0, resources: [] };
+
+    function log(line, cls) {
+      var div = document.createElement('div');
+      if (cls) div.className = cls;
+      div.textContent = line;
+      logEl.appendChild(div);
+    }
+    function ok(name, cond, detail) {
+      results.push({ name: name, pass: !!cond, detail: detail || '' });
+      log((cond ? 'PASS ' : 'FAIL ') + name + (detail ? '  [' + detail + ']' : ''), cond ? 'pass' : 'fail');
+      return !!cond;
+    }
+    function approx(a, b, tol) { return Math.abs(a - b) <= (tol === undefined ? 3 : tol); }
+    function pixelAt(u8, w, h, x, y) {
+      var i = ((y | 0) * w + (x | 0)) * 4;
+      return [u8[i], u8[i + 1], u8[i + 2], u8[i + 3]];
+    }
+    function pixelClose(p, exp, tol) {
+      return approx(p[0], exp[0], tol) && approx(p[1], exp[1], tol) && approx(p[2], exp[2], tol) && approx(p[3], exp[3], tol);
+    }
+    function px(p) { return 'rgba(' + p.join(',') + ')'; }
+
+    var VS_COLOR = [
+      '#version 300 es',
+      'precision highp float;',
+      'layout(location = 0) in vec2 a_pos;',
+      'layout(location = 1) in vec4 a_col;',
+      'out vec4 v_col;',
+      'void main() { v_col = a_col; gl_Position = vec4(a_pos, 0.0, 1.0); }'
+    ].join('\n');
+
+    var FS_COLOR = [
+      '#version 300 es',
+      'precision highp float;',
+      'in vec4 v_col;',
+      'uniform vec4 u_tint;',
+      'out vec4 o_color;',
+      'void main() { o_color = v_col * u_tint; }'
+    ].join('\n');
+
+    var VS_TEX = [
+      '#version 300 es',
+      'precision highp float;',
+      'layout(location = 0) in vec2 a_pos;',
+      'out vec2 v_uv;',
+      'void main() { v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }'
+    ].join('\n');
+
+    var FS_TEX = [
+      '#version 300 es',
+      'precision highp float;',
+      'in vec2 v_uv;',
+      'uniform sampler2D u_tex;',
+      'out vec4 o_color;',
+      'void main() { o_color = texture(u_tex, v_uv); }'
+    ].join('\n');
+
+    // Full-screen triangle: NDC coords covering the whole viewport.
+    var TRI = new Float32Array([
+      -1, -1, 1.0, 0.5, 0.25, 1.0,
+       3, -1, 1.0, 0.5, 0.25, 1.0,
+      -1,  3, 1.0, 0.5, 0.25, 1.0
+    ]);
+    var TRI_POS = new Float32Array([-1, -1, 3, -1, -1, 3]);
+
+    function stopAnim() {
+      if (anim.raf) { cancelAnimationFrame(anim.raf); anim.raf = 0; }
+      anim.resources.forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
+      anim.resources = [];
+      anim.prog = 0; anim.vao = 0; anim.vbo = 0;
+    }
+
+    function runTests() {
+      results = [];
+      logEl.textContent = '';
+      summaryEl.textContent = 'Running tests...';
+      stopAnim();
+      var MCGL = window.MCGL;
+      var H = window.MCGLHelpers;
+      if (!ok('helpers loaded', !!H && !!H.GL)) return finish();
+      if (!ok('MCGL loaded', !!MCGL)) return finish();
+
+      // 1. init
+      var inited = MCGL.init({ canvas: canvas, width: 640, height: 360 });
+      ok('init WebGL2 context', inited);
+      if (!inited) return finish();
+      var gl = MCGL.getContext();
+      var info = MCGL.glInfo();
+      log('  GL: ' + (info ? [info.vendor, info.renderer, info.version].join(' | ') : 'n/a'), 'info');
+      log('  GLSL: ' + (info ? info.glsl : 'n/a'), 'info');
+      log('  Extensions: ' + Object.keys(info ? info.extensions : {}).join(', '), 'info');
+      ok('canvas sized', canvas.width === 640 && canvas.height === 360, canvas.width + 'x' + canvas.height);
+
+      // 2. compile / link / reflect
+      var prog = MCGL.createProgram(VS_COLOR, FS_COLOR, 'color_test');
+      ok('createProgram (color)', prog > 0);
+      var cached = MCGL.createProgram(VS_COLOR, FS_COLOR, 'color_test_again');
+      ok('program cache hit', cached === prog, prog + ' vs ' + cached);
+      var pinfo = MCGL.programInfo(prog);
+      ok('program has attribs', pinfo && pinfo.attribs.length >= 2, pinfo ? pinfo.attribs.map(function (a) { return a.name + '@' + a.location; }).join(',') : '');
+      var uTint = MCGL.uniformLocation(prog, 'u_tint');
+      ok('uniformLocation u_tint', uTint > 0, 'handle ' + uTint);
+
+      // 3. VBO + VAO + draw arrays (NVN primitive 4 = TRIANGLES)
+      var vbo = MCGL.createBuffer({ target: 'array_buffer', data: TRI, usage: 'static_draw' });
+      ok('createBuffer', vbo > 0);
+      var vao = MCGL.setupVertexArray({
+        attributes: [
+          { location: 0, buffer: vbo, size: 2, type: 'float', stride: 24, offset: 0 },
+          { location: 1, buffer: vbo, size: 4, type: 'float', stride: 24, offset: 8 }
+        ]
+      });
+      ok('setupVertexArray', vao > 0);
+      MCGL.useProgram(prog);
+      MCGL.uniform4f(uTint, 1, 1, 1, 1);
+      MCGL.viewport(0, 0, 640, 360);
+      MCGL.clearColor(0, 0, 1, 1);
+      MCGL.clear('color');
+      MCGL.drawArrays(4, 0, 3, 1);
+      var pxColor = MCGL.readPixels(320, 180, 1, 1, 'rgba', 'unsigned_byte');
+      ok('drawArrays fullscreen triangle pixel', pxColor && pixelClose(pxColor, [255, 128, 64, 255], 4), pxColor ? px(pxColor) : 'null');
+
+      // 4. uniform value change
+      MCGL.uniform4f(uTint, 0.5, 0.5, 0.5, 1.0);
+      MCGL.clear('color');
+      MCGL.drawArrays(4, 0, 3, 1);
+      var pxDim = MCGL.readPixels(320, 180, 1, 1, 'rgba', 'unsigned_byte');
+      ok('uniform update changes output', pxDim && pixelClose(pxDim, [128, 64, 32, 255], 5), pxDim ? px(pxDim) : 'null');
+
+      // 5. named uniform setter
+      MCGL.setUniform4f(prog, 'u_tint', 1, 1, 1, 1);
+      MCGL.clear('color');
+      MCGL.drawArrays(4, 0, 3, 1);
+      var pxNamed = MCGL.readPixels(320, 180, 1, 1, 'rgba', 'unsigned_byte');
+      ok('setUniform4f by name', pxNamed && pixelClose(pxNamed, [255, 128, 64, 255], 4), pxNamed ? pxNamed.join(',') : 'null');
+
+      // 6. texture: create from NVN format 0x25 (RGBA8), upload, sample
+      var texProg = MCGL.createProgram(VS_TEX, FS_TEX, 'tex_test');
+      ok('createProgram (texture)', texProg > 0);
+      var tex = MCGL.createTexture({ target: '2d', nvnFormat: 0x25, width: 2, height: 2, unit: 0 });
+      ok('createTexture (NVN 0x25 RGBA8)', tex > 0);
+      var texData = new Uint8Array([
+        51, 153, 204, 255,  51, 153, 204, 255,
+        51, 153, 204, 255,  51, 153, 204, 255
+      ]);
+      MCGL.activeTexture(0);
+      var up = MCGL.texSubImage(tex, { level: 0, xoffset: 0, yoffset: 0, width: 2, height: 2, data: texData });
+      ok('texSubImage 2x2', up);
+      MCGL.setTextureParams(tex, { minFilter: 'nearest', magFilter: 'nearest', wrapS: 'clamp_to_edge', wrapT: 'clamp_to_edge' });
+      var uTex = MCGL.uniformLocation(texProg, 'u_tex');
+      ok('uniformLocation u_tex', uTex > 0);
+      MCGL.useProgram(texProg);
+      MCGL.uniform1i(uTex, 0);
+      MCGL.bindTexture('2d', tex, 0);
+      MCGL.bindVertexArray(vao);
+      MCGL.clearColor(0, 0, 0, 1);
+      MCGL.clear('color');
+      MCGL.drawArrays('triangles', 0, 3, 1);
+      var pxTex = MCGL.readPixels(320, 180, 1, 1, 'rgba', 'unsigned_byte');
+      ok('texture sample pixel', pxTex && pixelClose(pxTex, [51, 153, 204, 255], 4), pxTex ? px(pxTex) : 'null');
+      MCGL.deleteTexture(tex);
+
+      // 7. 2D array / 3D / cube texture allocation + upload
+      var arrTex = MCGL.createTexture({ target: '2d_array', nvnFormat: 0x25, width: 4, height: 4, layers: 2, unit: 0 });
+      var arrUp = arrTex > 0 && MCGL.texImage(arrTex, { level: 0, width: 4, height: 4, layers: 2, data: new Uint8Array(4 * 4 * 4 * 2) });
+      ok('2D array texture create+upload', arrTex > 0 && arrUp);
+      var tex3d = MCGL.createTexture({ target: '3d', nvnFormat: 0x25, width: 4, height: 4, depth: 3, unit: 0 });
+      var up3d = tex3d > 0 && MCGL.texImage(tex3d, { level: 0, width: 4, height: 4, depth: 3, data: new Uint8Array(4 * 4 * 4 * 3) });
+      ok('3D texture create+upload', tex3d > 0 && up3d);
+      var cubeTex = MCGL.createTexture({ target: 'cube', nvnFormat: 0x25, width: 4, height: 4, unit: 0 });
+      var cubeOk = cubeTex > 0;
+      if (cubeOk) {
+        for (var f = 0; f < 6; f++) {
+          cubeOk = cubeOk && MCGL.texImage(cubeTex, { level: 0, face: f, width: 4, height: 4, data: new Uint8Array(4 * 4 * 4) });
+        }
+      }
+      ok('cube map create+6 face uploads', cubeOk);
+      MCGL.deleteTexture(arrTex); MCGL.deleteTexture(tex3d); MCGL.deleteTexture(cubeTex);
+
+      // 8. sampler object
+      var smp = MCGL.createSampler({ minFilter: 'linear', magFilter: 'linear', wrapS: 'repeat', wrapT: 'repeat', wrapR: 'clamp_to_edge' });
+      ok('createSampler', smp > 0);
+      MCGL.bindSampler(0, smp);
+      MCGL.bindSampler(0, 0);
+      MCGL.deleteSampler(smp);
+
+      // 9. framebuffer render-to-texture + readPixels
+      var rtTex = MCGL.createTexture({ target: '2d', nvnFormat: 0x25, width: 64, height: 64, unit: 0 });
+      var fbo = MCGL.createFramebuffer({ colors: [rtTex], checkStatus: false });
+      ok('createFramebuffer', fbo > 0);
+      var fstat = MCGL.checkFramebufferStatus(fbo);
+      ok('framebuffer complete', fstat && fstat.complete, fstat ? fstat.name + ' ' + fstat.hex : 'null');
+      MCGL.bindFramebuffer(fbo);
+      MCGL.viewport(0, 0, 64, 64);
+      MCGL.clearColor(0, 1, 0, 1);
+      MCGL.clear('color');
+      var pxFbo = MCGL.readPixels(32, 32, 1, 1, 'rgba', 'unsigned_byte');
+      ok('FBO clear+readPixels green', pxFbo && pixelClose(pxFbo, [0, 255, 0, 255], 2), pxFbo ? px(pxFbo) : 'null');
+      MCGL.bindFramebuffer(0);
+      MCGL.deleteFramebuffer(fbo);
+      MCGL.deleteTexture(rtTex);
+
+      // 10. UBO + buffer base binding
+      var ubo = MCGL.createBuffer({ target: 'uniform_buffer', data: new Float32Array(16), usage: 'dynamic_draw' });
+      MCGL.bindBufferBase('uniform_buffer', 0, ubo);
+      ok('uniform buffer create+bindBase', ubo > 0);
+      MCGL.bindBufferBase('uniform_buffer', 0, 0);
+      MCGL.bindBuffer('uniform_buffer', 0);
+      MCGL.deleteBuffer(ubo);
+
+      // 11. state functions + present + stats
+      MCGL.setState({ blend: true, blendFunc: ['src_alpha', 'one_minus_src_alpha'], depthTest: true, depthFunc: 'lequal', cullFace: true, cullFaceMode: 'back', frontFace: 'ccw', clearColor: [0.05, 0.07, 0.11, 1] });
+      MCGL.scissor(0, 0, 640, 360);
+      MCGL.enable('scissor_test');
+      MCGL.drawArrays(4, 0, 3, 1);
+      MCGL.disable('scissor_test');
+      MCGL.viewport(0, 0, 640, 360);
+      MCGL.present();
+      var st = MCGL.getStats();
+      ok('stats drew frames', st.frames >= 1 && st.draws >= 4 && st.programs >= 2 && st.uploads >= 4, 'frames=' + st.frames + ' draws=' + st.draws + ' progs=' + st.programs + ' uploads=' + st.uploads);
+      ok('statsText non-empty', MCGL.statsText().indexOf('frame') >= 0, MCGL.statsText());
+      ok('no GL errors', MCGL.getErrorLog().length === 0, MCGL.getErrorLog().join(' | '));
+
+      // 12. C bridge smoke test with a fake wasm HEAPU8
+      var savedHeap = window.HEAPU8;
+      var heap = new Uint8Array(65536);
+      var enc = new TextEncoder();
+      function putStr(str, off) { var b = enc.encode(str); heap.set(b, off); heap[off + b.length] = 0; return off; }
+      var pVs = putStr(VS_COLOR, 0x100);
+      var pFs = putStr(FS_COLOR, 0x1000);
+      var pLbl = putStr('bridge_test', 0x2000);
+      var pName = putStr('u_tint', 0x2100);
+      window.HEAPU8 = heap;
+      var bprog = window.mcgl_create_program(pVs, pFs, pLbl) | 0;
+      ok('bridge mcgl_create_program', bprog > 0, 'prog=' + bprog);
+      var bLoc = bprog > 0 ? (window.mcgl_uniform_location(bprog, pName) | 0) : 0;
+      ok('bridge mcgl_uniform_location', bLoc > 0, 'handle=' + bLoc);
+      if (bprog > 0 && bLoc > 0) {
+        window.mcgl_use_program(bprog);
+        window.mcgl_uniform_4f(bLoc, 1, 1, 1, 1);
+        MCGL.bindVertexArray(vao);
+        MCGL.clearColor(0, 0, 1, 1);
+        MCGL.clear('color');
+        var drew = window.mcgl_draw_arrays(4, 0, 3, 1) | 0;
+        var pxB = MCGL.readPixels(320, 180, 1, 1, 'rgba', 'unsigned_byte');
+        ok('bridge draw + pixel', drew === 1 && pxB && pixelClose(pxB, [255, 128, 64, 255], 4), pxB ? px(pxB) : 'null');
+        window.mcgl_delete_program(bprog);
+      }
+      if (savedHeap === undefined) { try { delete window.HEAPU8; } catch (e) { window.HEAPU8 = undefined; } }
+      else window.HEAPU8 = savedHeap;
+
+      // Keep resources for the visual animation.
+      MCGL.deleteProgram(texProg);
+      MCGL.useProgram(prog);
+      MCGL.uniform4f(uTint, 1, 1, 1, 1);
+      MCGL.bindVertexArray(vao);
+      MCGL.deleteProgram(prog === cached ? cached : prog);
+      // Recreate the color program for the animation (the cache entry was deleted).
+      anim.prog = MCGL.createProgram(VS_COLOR, FS_COLOR, 'anim_color');
+      anim.vao = vao; anim.vbo = vbo; anim.uTint = MCGL.uniformLocation(anim.prog, 'u_tint');
+      anim.t0 = performance.now();
+      startAnim();
+      finish();
+    }
+
+    function startAnim() {
+      var MCGL = window.MCGL;
+      function frame(now) {
+        var t = (now - anim.t0) * 0.001;
+        MCGL.bindFramebuffer(0);
+        MCGL.viewport(0, 0, canvas.width, canvas.height);
+        MCGL.clearColor(0.05, 0.07, 0.11, 1);
+        MCGL.clear('color');
+        if (anim.prog) {
+          MCGL.useProgram(anim.prog);
+          MCGL.uniform4f(anim.uTint, 0.75 + 0.25 * Math.sin(t * 2.0), 0.85, 1.0, 1.0);
+          MCGL.bindVertexArray(anim.vao);
+          MCGL.drawArrays(4, 0, 3, 1);
+        }
+        MCGL.present();
+        anim.raf = requestAnimationFrame(frame);
+      }
+      anim.raf = requestAnimationFrame(frame);
+    }
+
+    function finish() {
+      var passed = results.filter(function (r) { return r.pass; }).length;
+      var failed = results.length - passed;
+      summaryEl.textContent = (failed === 0 ? 'ALL PASS' : 'FAILURES') + ': ' + passed + '/' + results.length + ' tests passed' +
+        (failed ? ' (' + failed + ' failed)' : '');
+      summaryEl.className = failed === 0 ? 'pass' : 'fail';
+      if (failed) {
+        log('FAILED: ' + results.filter(function (r) { return !r.pass; }).map(function (r) { return r.name; }).join('; '), 'fail');
+      }
+    }
+
+    document.getElementById('rerun').addEventListener('click', runTests);
+    window.addEventListener('load', runTests);
+  })();
+  </script>
+</body>
+</html>

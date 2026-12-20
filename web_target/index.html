@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Minecraft: Nintendo Switch Edition</title>
+  <link rel="stylesheet" href="shell/ui.css" />
+</head>
+<body>
+  <div id="mc-canvas"><canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="Game display"></canvas></div>
+
+  <div id="boot">
+    <span id="boot-text">Loading</span>
+    <div id="boot-line"><i id="boot-bar"></i></div>
+  </div>
+
+  <div id="err" hidden></div>
+
+  <button id="tab" type="button" aria-label="Menu" aria-controls="drawer" aria-expanded="false">&#9776;</button>
+  <aside id="drawer" aria-label="Game menu">
+    <div id="status">Loading</div>
+    <div id="perf">-- fps &middot; frame --</div>
+    <button id="btn-log" type="button">Log</button>
+    <button id="btn-keys" type="button">Keybinds</button>
+    <button id="btn-export" type="button">Export save</button>
+    <button id="btn-reset" type="button">Reset save</button>
+    <button id="btn-mute" type="button">Mute</button>
+    <button id="btn-fullscreen" type="button">Fullscreen</button>
+    <pre id="log" hidden></pre>
+  </aside>
+
+  <div id="keys" hidden role="dialog" aria-modal="true" aria-labelledby="keys-title">
+    <div id="keys-box">
+      <div id="keys-head">
+        <span id="keys-title">Keybinds</span>
+        <span id="keys-actions">
+          <button id="keys-reset" type="button">Reset defaults</button>
+          <button id="keys-close" type="button">Done</button>
+        </span>
+      </div>
+      <div id="keys-hint">Click a key, then press the new key. Esc closes this panel; click the key again to cancel.</div>
+      <div id="keys-list"></div>
+      <div id="keys-note">Mouse: click the game to lock the pointer. Move = look. Left button = ZR, right button = ZL, middle = right stick click. Wheel = hotbar (down = next, up = previous). Digit 1-9 = pick hotbar slot. A connected gamepad also works.</div>
+    </div>
+  </div>
+
+  <script src="shell/sw_register.js"></script>
+  <script src="shell/ui.js"></script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+{
+  "format": "webgl2-shader-manifest-v1",
+  "pairs": [
+    {
+      "pair_id": "builtin_luma_cas_present",
+      "vs_hash": "4341535f56530001",
+      "fs_hash": "4341535f46530001",
+      "vs_file": "builtin_luma_cas_present.vert",
+      "fs_file": "builtin_luma_cas_present.frag",
+      "vs_refl": {
+        "stage": "vs",
+        "ubos": [],
+        "samplers": [],
+        "warnings": []
+      },
+      "fs_refl": {
+        "stage": "fs",
+        "ubos": [
+          {
+            "name": "CasUbo",
+            "binding": 0
+          }
+        ],
+        "samplers": [
+          {
+            "name": "_MainTex",
+            "type": "sampler2D",
+            "binding": 0
+          }
+        ],
+        "warnings": []
+      }
+    },
+    {
+      "pair_id": "builtin_fallback_solid",
+      "vs_hash": "46424b5f56530001",
+      "fs_hash": "46424b5f46530001",
+      "vs_file": "builtin_fallback_solid.vert",
+      "fs_file": "builtin_fallback_solid.frag",
+      "vs_refl": {
+        "stage": "vs",
+        "ubos": [],
+        "samplers": [],
+        "warnings": []
+      },
+      "fs_refl": {
+        "stage": "fs",
+        "ubos": [],
+        "samplers": [],
+        "warnings": []
+      }
+    },
+    {
+      "pair_id": "builtin_fallback_tex",
+      "vs_hash": "46424b5f56530001",
+      "fs_hash": "46424b5f46530002",
+      "vs_file": "builtin_fallback_tex.vert",
+      "fs_file": "builtin_fallback_tex.frag",
+      "vs_refl": {
+        "stage": "vs",
+        "ubos": [],
+        "samplers": [],
+        "warnings": []
+      },
+      "fs_refl": {
+        "stage": "fs",
+        "ubos": [],
+        "samplers": [
+          {
+            "name": "t0",
+            "type": "sampler2D",
+            "binding": 0
+          }
+        ],
+        "warnings": []
+      }
+    }
+  ],
+  "files": []
+}

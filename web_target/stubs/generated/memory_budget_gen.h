@@ -1,0 +1,18 @@
+// Shim for the ACNH generated memory budget header (not present in this tree).
+#pragma once
+#define ACNH_MEM_PBC_CACHE_SLOTS 16u
+#define ACNH_MEM_PBC_CACHE_SLOT_BYTES (54u * 1024u)
+#define ACNH_MEM_RETAIL_CSYS    (87556096ull)
+#define ACNH_MEM_RETAIL_CGFX    (36175872ull)
+#define ACNH_MEM_RETAIL_CRES    (99614720ull)
+#define ACNH_MEM_RETAIL_CSND    (35913728ull)
+#define ACNH_MEM_RETAIL_CSCENE  (126615552ull)
+#define ACNH_MEM_RETAIL_COTHERS (308281344ull)
+#define ACNH_MEM_CEMU_CSYS      (122683392ull)
+#define ACNH_MEM_CEMU_CGFX      (106692608ull)
+#define ACNH_MEM_CEMU_CRES      (71303168ull)
+#define ACNH_MEM_CEMU_CSND      (32768000ull)
+#define ACNH_MEM_CEMU_CSCENE    (127926272ull)
+#define ACNH_MEM_CEMU_COTHERS   (354418688ull)
+#define ACNH_MEM_FOR_XLINK_ASSET_RETAIL (31719424ull)
+#define ACNH_MEM_FOR_XLINK_ASSET_CEMU   (28573696ull)

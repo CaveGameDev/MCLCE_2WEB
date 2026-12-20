@@ -1,0 +1,17 @@
+# Build output and local game data (not part of the source tree)
+/build/*
+!/build/lifted/
+/out/
+/nsp_raw/
+/nsp_decrypted/
+/keys/
+/save/
+
+# Local toolchains and downloaded Python packages
+/tools/emsdk/
+/tools/pydeps/
+
+# Caches
+__pycache__/
+*.pyc
+*.o
