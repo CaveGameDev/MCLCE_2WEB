@@ -2447,10 +2447,10 @@ typedef struct Wgl2AttrSig {
     uint32_t nstream;
     uint32_t base_bits;
     uint32_t raw[16];
-    uint32_t stride[8];
-    uint32_t div[8];
-    uint64_t vaddr[8];
-    uint64_t vsize[8];
+    uint32_t stride[16];
+    uint32_t div[16];
+    uint64_t vaddr[16];
+    uint64_t vsize[16];
 } Wgl2AttrSig;
 static Wgl2AttrSig s_asig;
 
@@ -2462,7 +2462,7 @@ static bool wgl2_attr_sig_match(float base_vtx) {
     uint32_t bb = 0u; memcpy(&bb, &base_vtx, 4u);
     if (s_asig.base_bits != bb) return false;
     uint32_t na = (R.nattrib > 16) ? 16u : (uint32_t)(R.nattrib > 0 ? R.nattrib : 0);
-    uint32_t ns = (R.nstream > 8) ? 8u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
+    uint32_t ns = (R.nstream > 16) ? 16u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
     if (s_asig.nattrib != na || s_asig.nstream != ns) return false;
     for (uint32_t i = 0; i < na; i++) if (s_asig.raw[i] != R.attribs[i]) return false;
     for (uint32_t i = 0; i < ns; i++) {
@@ -2473,7 +2473,7 @@ static bool wgl2_attr_sig_match(float base_vtx) {
 }
 static void wgl2_attr_sig_store(float base_vtx) {
     uint32_t na = (R.nattrib > 16) ? 16u : (uint32_t)(R.nattrib > 0 ? R.nattrib : 0);
-    uint32_t ns = (R.nstream > 8) ? 8u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
+    uint32_t ns = (R.nstream > 16) ? 16u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
     s_asig.valid = 0u;
     s_asig.epoch = s_asig_epoch;
     s_asig.nattrib = na; s_asig.nstream = ns;

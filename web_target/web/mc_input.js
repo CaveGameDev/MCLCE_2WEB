@@ -537,10 +537,11 @@
     if (e.button === 0) mouseBtns &= ~1;
     else if (e.button === 2) mouseBtns &= ~2;
     else if (e.button === 1) mouseBtns &= ~4;
-    if (mouseDragTouch && touchSource === 'mouse' && e.button === 0) {
+    if (mouseDragTouch && touchSource === 'mouse') {
       // A click that never moved is a tap; a drag ends where the pointer is.
+      // Release on any button or a pointercancel (button = -1): a stuck touch
+      // would hold the game's finger down forever.
       setTouchClientXY(e);
-      touchDown = false;
       clearTouch();
     }
   }
