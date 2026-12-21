@@ -283,6 +283,24 @@ static struct {
     double            perf_commit_ms;             // [gl2perf] time spent in the last commit_frame
     uint32_t          perf_frames;                // [gl2perf] presents so far
     uint64_t          perf_last_draws;            // [gl2perf] st_draws at the last log
+    double            perf_replay_ms;             // [gl2perf] replay ms summed since the last log
+    uint64_t          perf_buf_calls;             // [gl2perf] buffer uploads since the last log
+    uint64_t          perf_buf_bytes;             // [gl2perf] bytes uploaded since the last log
+    double            perf_draw_ms;               // [gl2perf] time inside wgl2_execute_draw
+    double            perf_bind_ms;               // [gl2perf] time inside wgl2_bind_resources
+    double            perf_state_ms;              // [gl2perf] time inside wgl2_apply_gl_state
+    double            perf_attr_ms;               // [gl2perf] time inside wgl2_setup_attribs
+    uint64_t          perf_cb[5];                 // [gl2perf] buf cache: reuse/hit/new/inval/diff
+    uint64_t          perf_inval_n;               // [gl2perf] invalidate calls
+    uint64_t          perf_inval_b;               // [gl2perf] invalidated bytes
+    double            perf_quad_ms;               // [gl2perf] time inside the quad draw path
+    double            perf_gldraw_ms;             // [gl2perf] time inside glDraw* calls
+    double            perf_prog_ms;               // [gl2perf] time inside program lookup/use
+    uint64_t          perf_quad_hit, perf_quad_new, perf_exp_hit, perf_exp_new;
+    double            perf_hash_mb;               // [gl2perf] bytes hashed, MB
+    double            perf_hash_ms, perf_bind_ubo_ms, perf_qstate_ms, perf_qattr_ms;
+    uint64_t          perf_asig_hit, perf_asig_miss;  // [gl2perf] attrib signature cache
+    GLuint            cur_prog;                   // GL program shadow (0 = none)
 
     // Texture unit binding shadow used by wgl2_bind_resources: the game binds
     // every stream/slot on every draw, but most units stay empty; only units
@@ -294,6 +312,10 @@ static struct {
     GLuint            tu_id[32];                  // bound texture (0 = none)
     GLuint            tu_smp[32];                 // bound sampler object (0 = none)
 } g_gl2;
+
+static void wgl2_bind_fbo(GLuint fbo);
+static void wgl2_gls_reset(void);
+static void wgl2_attr_sig_reset(void);
 
 // ============================================================================
 // Replay state (mirrors the NVN command buffer shadow state)
@@ -428,6 +450,13 @@ static uint32_t g_pass_prog_max[16];
 static uint64_t g_pass_prog_verts[16];
 static const NvnTexture *g_pass_c0, *g_pass_d1;
 static uint64_t g_b_buf_calls, g_b_buf_bytes, g_b_tex_calls, g_b_tex_bytes, g_b_prog_builds;
+static uint64_t g_b_cb[5], g_b_inval_n, g_b_inval_b;
+static double g_b_draw_ms, g_b_bind_ms, g_b_state_ms, g_b_attr_ms;
+static double g_b_quad_ms, g_b_gldraw_ms, g_b_prog_ms;
+static double g_b_hash_ms, g_b_bind_ubo_ms, g_b_qstate_ms, g_b_qattr_ms;
+static uint64_t g_b_exp_hit, g_b_exp_new, g_b_quad_hit, g_b_quad_new, g_b_hash_b;
+static uint64_t g_b_asig_hit, g_b_asig_miss;
+static uint32_t s_asig_epoch = 1u;   // bumped on every new GL vertex buffer id
 static uint32_t g_b_rt_changes, g_big_logs;
 static uint64_t s_tu_binds, s_tu_refs;   // texture-unit ops issued / texture refs seen (perf)
 #ifdef __EMSCRIPTEN__
@@ -988,6 +1017,7 @@ static void wgl2_init_present_pipeline(void) {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (const void *)(2 * sizeof(float)));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    wgl2_attr_sig_reset();
 }
 
 // ============================================================================
@@ -1074,6 +1104,13 @@ static void wgl2_apply_tex_params(const NvnTexture *tex, Wgl2Tex *wt) {
 static void wgl2_tex_units_reset(void) {
     g_gl2.tu_known = 0u;
     g_gl2.cur_active_unit = -1;
+}
+
+static void wgl2_use_program(GLuint prog) {
+    if (g_gl2.cur_prog != prog) {
+        glUseProgram(prog);
+        g_gl2.cur_prog = prog;
+    }
 }
 
 static void wgl2_activate_unit(int unit) {
@@ -1301,7 +1338,7 @@ static bool wgl2_dbg_read_tex_stats(Wgl2Tex *wt, uint32_t *out_nb, uint32_t *out
     if (!g_gl2.initialized || !wt || !wt->gl_id) return false;
     if (wt->gl_target != GL_TEXTURE_2D || wt->is_depth) return false;
     if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    wgl2_bind_fbo(g_gl2.scratch_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wt->gl_id, 0);
     GLenum db = GL_COLOR_ATTACHMENT0;
     glDrawBuffers(1, &db);
@@ -1337,7 +1374,7 @@ static bool wgl2_dbg_read_tex_stats(Wgl2Tex *wt, uint32_t *out_nb, uint32_t *out
             }
         }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    wgl2_bind_fbo(0);
     g_gl2.cur_fbo_valid = false;
     R.rt_dirty = true;
     return ok;
@@ -1348,7 +1385,7 @@ static bool wgl2_dbg_read_tex_pixel(Wgl2Tex *wt, uint32_t x, uint32_t y, float o
     if (!g_gl2.initialized || !wt || !wt->gl_id) return false;
     if (wt->gl_target != GL_TEXTURE_2D || wt->is_depth) return false;
     if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    wgl2_bind_fbo(g_gl2.scratch_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wt->gl_id, 0);
     GLenum db = GL_COLOR_ATTACHMENT0;
     glDrawBuffers(1, &db);
@@ -1364,7 +1401,7 @@ static bool wgl2_dbg_read_tex_pixel(Wgl2Tex *wt, uint32_t x, uint32_t y, float o
         glReadPixels((GLint)x, (GLint)y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
         for (int k = 0; k < 4; k++) out[k] = (float)px[k] / 255.0f;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    wgl2_bind_fbo(0);
     g_gl2.cur_fbo_valid = false;
     R.rt_dirty = true;
     return ok;
@@ -1379,7 +1416,7 @@ EMSCRIPTEN_KEEPALIVE void wgl2_take_screenshot(void) {
     uint32_t w = wt->width, h = wt->height;
     if (!w || !h || w > 4096u || h > 4096u) return;
     if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    wgl2_bind_fbo(g_gl2.scratch_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wt->gl_id, 0);
     GLenum db = GL_COLOR_ATTACHMENT0;
     glDrawBuffers(1, &db);
@@ -1420,7 +1457,7 @@ EMSCRIPTEN_KEEPALIVE void wgl2_take_screenshot(void) {
             free(buf);
         }
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    wgl2_bind_fbo(0);
     g_gl2.cur_fbo_valid = false;
     R.rt_dirty = true;
 }
@@ -1510,12 +1547,12 @@ static void wgl2_rt_draw_buffers(void) {
 static void wgl2_bind_current_rt(void) {
     if (!g_gl2.initialized) return;
     if (!R.rt_dirty && g_gl2.cur_fbo_valid) {
-        glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.cur_fbo);
+        wgl2_bind_fbo(g_gl2.cur_fbo);
         /* the FBO keeps its draw buffer set; draws change it as needed */
         return;
     }
     if (R.rt_n == 0 && !R.rt_depth) {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        wgl2_bind_fbo(0);
         g_gl2.cur_fbo = 0;
         g_gl2.cur_fbo_valid = true;
         g_gl2.rt_w = g_gl2.canvas_w;
@@ -1535,7 +1572,7 @@ static void wgl2_bind_current_rt(void) {
         }
     }
     if (e) {
-        glBindFramebuffer(GL_FRAMEBUFFER, e->fbo);
+        wgl2_bind_fbo(e->fbo);
         g_gl2.cur_fbo = e->fbo;
         g_gl2.cur_fbo_valid = true;
         g_gl2.rt_w = e->w;
@@ -1563,7 +1600,7 @@ static void wgl2_bind_current_rt(void) {
     memset(slot, 0, sizeof *slot);
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    wgl2_bind_fbo(fbo);
     static const GLenum kAttach[8] = {
         GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3,
         GL_COLOR_ATTACHMENT4, GL_COLOR_ATTACHMENT5, GL_COLOR_ATTACHMENT6, GL_COLOR_ATTACHMENT7,
@@ -2143,7 +2180,7 @@ static Wgl2Program *wgl2_get_program(NvnProgram *pvs, NvnProgram *pfs, uint32_t 
     wp->fallback = (fb_vs || fb_fs);
     g_b_prog_builds++;
     // Sampler unit uniforms (glUniform1i) need the program to be current.
-    glUseProgram(gp);
+    wgl2_use_program(gp);
     wgl2_setup_program_bindings(wp, vuse, fuse);
     free(vown);
     free(fown);
@@ -2164,8 +2201,180 @@ static Wgl2Program *wgl2_get_program(NvnProgram *pvs, NvnProgram *pfs, uint32_t 
 // Buffer uploads (VBO / UBO) with per-batch cache
 // ============================================================================
 static void wgl2_invalidate_int_exp(uint64_t addr, uint64_t size);
+
+// ---- Stream buffer cache ---------------------------------------------------
+// Vertex, index and uniform data lives in guest memory that the game writes
+// directly (CPU stores), so the backend cannot see which range changed.  Every
+// buffered range is keyed by (address, size, target) and carries a 64-bit hash
+// of the guest bytes: an unchanged range reuses its GL buffer with no GL call,
+// a changed range re-uploads into the same buffer.  Static world geometry is
+// therefore uploaded once instead of every frame.
+#define WGL2_CBUF_N 8192u
+#define WGL2_CBUF_MASK (WGL2_CBUF_N - 1u)
+typedef struct Wgl2CBuf {
+    uint64_t addr;
+    uint64_t size;
+    uint64_t hash;
+    GLuint   buf;
+    uint32_t target;
+    uint32_t pad;        // >0: buffer is zero-padded to this many bytes
+    uint32_t seen_gen;   // batch in which this range was already validated
+    uint8_t  used;
+    uint8_t  hash_ok;
+} Wgl2CBuf;
+static Wgl2CBuf s_cbuf[WGL2_CBUF_N];
+
+// Shadows for the data buffer bindings (ARRAY_BUFFER is global state, the
+// ELEMENT_ARRAY_BUFFER binding lives in the default VAO).  0xFFFFFFFF = unknown.
+static GLuint s_arr_buf = 0xFFFFFFFFu;
+static GLuint s_elem_buf = 0xFFFFFFFFu;
+static void wgl2_bind_buf(GLenum target, GLuint buf) {
+    if (target == GL_ARRAY_BUFFER) {
+        if (s_arr_buf != buf) { glBindBuffer(GL_ARRAY_BUFFER, buf); s_arr_buf = buf; }
+    } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        if (s_elem_buf != buf) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buf); s_elem_buf = buf; }
+    } else {
+        glBindBuffer(target, buf);
+    }
+}
+
+static uint64_t wgl2_mem_hash(const void *p, uint64_t size) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h1 = 1469598103934665603ull, h2 = 0x9E3779B97F4A7C15ull;
+    uint64_t h3 = 0xC2B2AE3D27D4EB4Full, h4 = 0x165667B19E3779F9ull;
+    uint64_t i = 0;
+    for (; i + 32u <= size; i += 32u) {
+        uint64_t v0, v1, v2, v3;
+        memcpy(&v0, b + i, 8u); memcpy(&v1, b + i + 8u, 8u);
+        memcpy(&v2, b + i + 16u, 8u); memcpy(&v3, b + i + 24u, 8u);
+        h1 = (h1 ^ v0) * 1099511628211ull;
+        h2 = (h2 ^ v1) * 1099511628211ull;
+        h3 = (h3 ^ v2) * 1099511628211ull;
+        h4 = (h4 ^ v3) * 1099511628211ull;
+    }
+    for (; i + 8u <= size; i += 8u) {
+        uint64_t v;
+        memcpy(&v, b + i, 8u);
+        h1 = (h1 ^ v) * 1099511628211ull;
+    }
+    uint64_t h = h1 ^ (h2 << 1) ^ (h3 << 7) ^ (h4 << 13);
+    h ^= h >> 29; h *= 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    for (; i < size; i++) h = (h ^ (uint64_t)b[i]) * 1099511628211ull;
+    return h;
+}
+
+static uint32_t wgl2_cbuf_index(uint64_t addr, uint64_t size, uint32_t target) {
+    uint64_t k = addr ^ (size * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)target << 40);
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    return (uint32_t)k & WGL2_CBUF_MASK;
+}
+
+static GLuint wgl2_stream_buf(uint32_t target, uint64_t addr, uint64_t size) {
+    if (!wgl2_guest_ok(addr, size) || size == 0ull) return 0;
+    Wgl2CBuf *e = &s_cbuf[wgl2_cbuf_index(addr, size, target)];
+    // Several attributes of one draw usually share a stream: once a range is
+    // validated in this batch, reuse it without hashing the bytes again.
+    if (e->used && e->addr == addr && e->size == size && e->target == target &&
+        e->buf && e->seen_gen == g_gl2.upload_gen) {
+        g_b_cb[0]++;
+        return e->buf;
+    }
+    const void *src = g_cptr(addr);
+    double ht0_ = emscripten_get_now();
+    uint64_t h = wgl2_mem_hash(src, size);
+    g_b_hash_ms += emscripten_get_now() - ht0_;
+    g_b_hash_b += size;
+    if (e->used && e->addr == addr && e->size == size && e->target == target) {
+        if (e->buf && e->hash_ok && e->hash == h) { g_b_cb[1]++; e->seen_gen = g_gl2.upload_gen; return e->buf; }
+        g_b_cb[e->hash_ok ? 4 : 3]++;
+        if (!e->buf) { glGenBuffers(1, &e->buf); s_asig_epoch++; }
+        if (!e->buf) return 0;
+        wgl2_bind_buf((GLenum)target, e->buf);
+        glBufferData((GLenum)target, (GLsizeiptr)size, src, GL_STREAM_DRAW);
+        e->hash = h; e->hash_ok = 1; e->pad = 0u;
+        e->seen_gen = g_gl2.upload_gen;
+        g_b_buf_calls++;
+        g_b_buf_bytes += size;
+        return e->buf;
+    }
+    GLuint nb = 0;
+    g_b_cb[2]++;
+    glGenBuffers(1, &nb);
+    if (!nb) return 0;
+    s_asig_epoch++;
+    wgl2_bind_buf((GLenum)target, nb);
+    glBufferData((GLenum)target, (GLsizeiptr)size, src, GL_STREAM_DRAW);
+    g_b_buf_calls++;
+    g_b_buf_bytes += size;
+    e->addr = addr; e->size = size; e->hash = h; e->hash_ok = 1;
+    e->buf = nb; e->target = target; e->pad = 0u; e->used = 1;
+    e->seen_gen = g_gl2.upload_gen;
+    return nb;
+}
+
+// Same cache, but the uploaded buffer is zero-padded to `pad_to` bytes: a GL
+// uniform block is larger than the NVN uniform range the game binds.  The hash
+// covers only the guest bytes; unchanged bytes reuse the GL buffer with no
+// upload at all.
+static GLuint wgl2_stream_buf_pad(uint32_t target, uint64_t addr, uint64_t size, uint32_t pad_to) {
+    if (pad_to <= size) return wgl2_stream_buf(target, addr, size);
+    if (!wgl2_guest_ok(addr, size) || size == 0ull || !g_gl2.pad_scratch ||
+        pad_to > WGL2_ZERO_UBO_SIZE) return 0;
+    Wgl2CBuf *e = &s_cbuf[wgl2_cbuf_index(addr, size, target)];
+    if (e->used && e->addr == addr && e->size == size && e->target == target &&
+        e->pad == pad_to && e->buf && e->seen_gen == g_gl2.upload_gen) {
+        g_b_cb[0]++;
+        return e->buf;
+    }
+    const void *src = g_cptr(addr);
+    double ht0_ = emscripten_get_now();
+    uint64_t h = wgl2_mem_hash(src, size);
+    g_b_hash_ms += emscripten_get_now() - ht0_;
+    g_b_hash_b += size;
+    if (e->used && e->addr == addr && e->size == size && e->target == target && e->pad == pad_to) {
+        if (e->buf && e->hash_ok && e->hash == h) { g_b_cb[1]++; e->seen_gen = g_gl2.upload_gen; return e->buf; }
+        g_b_cb[e->hash_ok ? 4 : 3]++;
+        if (!e->buf) { glGenBuffers(1, &e->buf); s_asig_epoch++; }
+        if (!e->buf) return 0;
+        memset(g_gl2.pad_scratch, 0, pad_to);
+        memcpy(g_gl2.pad_scratch, src, (size_t)size);
+        wgl2_bind_buf((GLenum)target, e->buf);
+        glBufferData((GLenum)target, (GLsizeiptr)pad_to, g_gl2.pad_scratch, GL_STREAM_DRAW);
+        e->hash = h; e->hash_ok = 1;
+        e->seen_gen = g_gl2.upload_gen;
+        g_b_buf_calls++;
+        g_b_buf_bytes += pad_to;
+        return e->buf;
+    }
+    GLuint nb = 0;
+    g_b_cb[2]++;
+    glGenBuffers(1, &nb);
+    if (!nb) return 0;
+    s_asig_epoch++;
+    memset(g_gl2.pad_scratch, 0, pad_to);
+    memcpy(g_gl2.pad_scratch, src, (size_t)size);
+    wgl2_bind_buf((GLenum)target, nb);
+    glBufferData((GLenum)target, (GLsizeiptr)pad_to, g_gl2.pad_scratch, GL_STREAM_DRAW);
+    g_b_buf_calls++;
+    g_b_buf_bytes += pad_to;
+    e->addr = addr; e->size = size; e->hash = h; e->hash_ok = 1;
+    e->buf = nb; e->target = target; e->pad = pad_to; e->used = 1;
+    e->seen_gen = g_gl2.upload_gen;
+    return nb;
+}
+
+static uint64_t wgl2_stream_hash(uint64_t addr, uint64_t size) {
+    Wgl2CBuf *e = &s_cbuf[wgl2_cbuf_index(addr, size, GL_ARRAY_BUFFER)];
+    if (e->used && e->addr == addr && e->size == size && e->target == GL_ARRAY_BUFFER && e->hash_ok)
+        return e->hash;
+    return 0ull;
+}
+
 static void wgl2_invalidate_buffers(uint64_t addr, uint64_t size) {
     uint64_t end = addr + size;
+    g_b_inval_n++; g_b_inval_b += size;
     wgl2_invalidate_int_exp(addr, size);
     for (int s = 0; s < 16; s++) {
         Wgl2BufSlot *b = &g_gl2.vbo_bufs[s];
@@ -2177,30 +2386,139 @@ static void wgl2_invalidate_buffers(uint64_t addr, uint64_t size) {
             if (b->gen && b->addr < end && addr < b->addr + b->size) b->gen = 0;
         }
     }
+    for (uint32_t i = 0; i < WGL2_CBUF_N; i++) {
+        Wgl2CBuf *e = &s_cbuf[i];
+        if (e->used && e->hash_ok && e->addr < end && addr < e->addr + e->size) {
+            e->hash_ok = 0;
+            e->seen_gen = 0;
+        }
+    }
 }
 
 static GLuint wgl2_upload_buf_slot(Wgl2BufSlot *slot, uint64_t addr, uint64_t size) {
-    if (!slot) return 0;
-    if (!wgl2_guest_ok(addr, size) || size == 0ull) return 0;
-    if (slot->gen == g_gl2.upload_gen && slot->buf && slot->addr == addr && slot->size == size) {
-        return slot->buf;
+    (void)slot;
+    return wgl2_stream_buf(GL_ARRAY_BUFFER, addr, size);
+}
+
+// ---- GL state shadow -------------------------------------------------------
+// apply_gl_state() computes the final GL arguments into a POD key; a key equal
+// to the last applied one needs no GL call at all.  Anything outside the draw
+// path that changes GL state (clears, copies, present, FBO changes) calls
+// wgl2_gls_reset(), and the batch loop resets the shadow once per frame.
+typedef struct Wgl2GlKey {
+    int32_t fbo;
+    int32_t vp[4];
+    int32_t sc_on; int32_t sc[4];
+    int32_t dr[2];
+    int32_t ds_en; int32_t ds_mask; int32_t ds_func;
+    int32_t st_en; int32_t st_fcmp; int32_t st_bcmp; int32_t st_fref; int32_t st_bref;
+    int32_t st_fmask; int32_t st_bmask;
+    int32_t st_fop[3]; int32_t st_bop[3];
+    int32_t st_fvmask; int32_t st_bvmask;
+    int32_t blend_en; int32_t cmask;
+    int32_t bsrc; int32_t bdst; int32_t bsrcA; int32_t bdstA; int32_t beq; int32_t beqA;
+    int32_t bcol[4];
+    int32_t draw_mask; int32_t nrt; int32_t rt_dm; int32_t cur_dm;
+    int32_t cull_en; int32_t cull_face; int32_t front;
+    int32_t po_en; int32_t po[2];
+    int32_t a2c;
+} Wgl2GlKey;
+static Wgl2GlKey s_glk;
+static bool s_glk_ok = false;
+static uint32_t s_bound_fbo = 0xFFFFFFFFu;
+
+typedef struct Wgl2AttribShadow {
+    uint32_t ok;        // bit i: pointer state of attrib i is known
+    uint32_t enabled;   // bit i: attrib array i is enabled
+    uint32_t div_ok;    // bit i: divisor of attrib i is known
+    GLuint   buf[16];
+    int32_t  size[16], type[16], norm[16], stride[16], off[16], div[16];
+} Wgl2AttribShadow;
+static Wgl2AttribShadow s_att;
+
+// Fast path for wgl2_setup_attribs: the inputs of the last call (attribute
+// formats, vertex buffer ranges, strides/divisors, base vertex) are remembered.
+// Equal inputs need no work: the GL attribute state is already set.  An
+// attribute reset or a new GL vertex buffer id clears the signature.
+typedef struct Wgl2AttrSig {
+    uint32_t valid;
+    uint32_t epoch;
+    uint32_t nattrib;
+    uint32_t nstream;
+    uint32_t base_bits;
+    uint32_t raw[16];
+    uint32_t stride[8];
+    uint32_t div[8];
+    uint64_t vaddr[8];
+    uint64_t vsize[8];
+} Wgl2AttrSig;
+static Wgl2AttrSig s_asig;
+
+static void wgl2_attr_sig_reset(void) {
+    s_asig.valid = 0u;
+}
+static bool wgl2_attr_sig_match(float base_vtx) {
+    if (!s_asig.valid || s_asig.epoch != s_asig_epoch) return false;
+    uint32_t bb = 0u; memcpy(&bb, &base_vtx, 4u);
+    if (s_asig.base_bits != bb) return false;
+    uint32_t na = (R.nattrib > 16) ? 16u : (uint32_t)(R.nattrib > 0 ? R.nattrib : 0);
+    uint32_t ns = (R.nstream > 8) ? 8u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
+    if (s_asig.nattrib != na || s_asig.nstream != ns) return false;
+    for (uint32_t i = 0; i < na; i++) if (s_asig.raw[i] != R.attribs[i]) return false;
+    for (uint32_t i = 0; i < ns; i++) {
+        if (s_asig.vaddr[i] != R.vbos[i].address || s_asig.vsize[i] != R.vbos[i].size) return false;
+        if (s_asig.stride[i] != R.streams[i][0] || s_asig.div[i] != R.streams[i][1]) return false;
     }
-    if (!slot->buf) glGenBuffers(1, &slot->buf);
-    if (!slot->buf) return 0;
-    glBindBuffer(GL_ARRAY_BUFFER, slot->buf);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)size, g_cptr(addr), GL_STREAM_DRAW);
-    g_b_buf_calls++;
-    g_b_buf_bytes += size;
-    slot->addr = addr;
-    slot->size = size;
-    slot->gen = g_gl2.upload_gen;
-    return slot->buf;
+    return true;
+}
+static void wgl2_attr_sig_store(float base_vtx) {
+    uint32_t na = (R.nattrib > 16) ? 16u : (uint32_t)(R.nattrib > 0 ? R.nattrib : 0);
+    uint32_t ns = (R.nstream > 8) ? 8u : (uint32_t)(R.nstream > 0 ? R.nstream : 0);
+    s_asig.valid = 0u;
+    s_asig.epoch = s_asig_epoch;
+    s_asig.nattrib = na; s_asig.nstream = ns;
+    uint32_t bb = 0u; memcpy(&bb, &base_vtx, 4u);
+    s_asig.base_bits = bb;
+    for (uint32_t i = 0; i < na; i++) s_asig.raw[i] = R.attribs[i];
+    for (uint32_t i = 0; i < ns; i++) {
+        s_asig.vaddr[i] = R.vbos[i].address; s_asig.vsize[i] = R.vbos[i].size;
+        s_asig.stride[i] = R.streams[i][0]; s_asig.div[i] = R.streams[i][1];
+    }
+    s_asig.valid = 1u;
+}
+
+static void wgl2_gls_reset(void) {
+    s_asig.valid = 0u;
+    s_glk_ok = false;
+    s_bound_fbo = 0xFFFFFFFFu;
+    s_arr_buf = 0xFFFFFFFFu;
+    s_elem_buf = 0xFFFFFFFFu;
+    // The shadow no longer knows which attribute arrays are enabled: turn them
+    // all off so the next wgl2_setup_attribs() starts from a known state.
+    for (int i = 0; i < 16; i++) glDisableVertexAttribArray((GLuint)i);
+    s_att.ok = 0u;
+    s_att.enabled = 0u;
+    s_att.div_ok = 0u;
+}
+
+static void wgl2_bind_fbo(GLuint fbo) {
+    if (s_bound_fbo != (uint32_t)fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        s_bound_fbo = (uint32_t)fbo;
+    }
 }
 
 // ============================================================================
 // Draw pipeline
 // ============================================================================
+static GLuint s_ubo_bind[32];
+static uint32_t s_ubo_bind_gen = 0u;
 static void wgl2_bind_resources(Wgl2Program *wp) {
+    double bubo_t0 = emscripten_get_now();
+    if (s_ubo_bind_gen != g_gl2.upload_gen) {
+        s_ubo_bind_gen = g_gl2.upload_gen;
+        memset(s_ubo_bind, 0, sizeof s_ubo_bind);
+    }
     // Uniform buffers: bind each active block of this program to its own binding
     // point from the per-program map built in wgl2_setup_program_bindings().
     if (wp) {
@@ -2226,16 +2544,8 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
                                NVN uniform range the game actually binds. Upload the real
                                bytes zero-padded to the GL block size; using zero_ubo here
                                would drop all the game's constants. */
-                            uint32_t need = ub->min_size;
-                            if (!g_gl2.pad_ubo[st][sl]) glGenBuffers(1, &g_gl2.pad_ubo[st][sl]);
-                            if (g_gl2.pad_ubo[st][sl]) {
-                                memset(g_gl2.pad_scratch, 0, need);
-                                memcpy(g_gl2.pad_scratch, g_cptr(br.address), (size_t)sz);
-                                glBindBuffer(GL_UNIFORM_BUFFER, g_gl2.pad_ubo[st][sl]);
-                                glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)need, g_gl2.pad_scratch, GL_STREAM_DRAW);
-                                buf = g_gl2.pad_ubo[st][sl];
-                                bound_sz = need;
-                            }
+                            buf = wgl2_stream_buf_pad(GL_UNIFORM_BUFFER, br.address, sz, ub->min_size);
+                            if (buf) bound_sz = (uint64_t)ub->min_size;
                         }
                     }
                     if (g_cap_dbg_bind && g_cap_ublogs < 400u) {
@@ -2272,10 +2582,18 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
                 LOG("[cap] ubind name=%s kind=%u st=%d sl=%d min=%u bound=%llu (synth)\n", ub->name, (unsigned)ub->kind,
                     (int)ub->stage, (int)ub->slot, (unsigned)ub->min_size, (unsigned long long)bound_sz);
             }
-            glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)ub->binding, buf);
+            if (ub->binding < 32u) {
+                if (s_ubo_bind[ub->binding] != buf) {
+                    glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)ub->binding, buf);
+                    s_ubo_bind[ub->binding] = buf;
+                }
+            } else {
+                glBindBufferBase(GL_UNIFORM_BUFFER, (GLuint)ub->binding, buf);
+            }
         }
     }
 
+    g_b_bind_ubo_ms += emscripten_get_now() - bubo_t0;
     // Texture + sampler bindings
     /* Current render-target texture ids: never bind one of them to an active
        sampler while drawing to it (framebuffer/texture feedback loop). */
@@ -2291,6 +2609,8 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
     }
     // Phase A: resolve the textures/samplers this draw references (uploads happen here).
     struct { int unit; Wgl2Tex *wt; GLuint smp; uint8_t is_rt; } want[32];
+    int8_t widx[32];
+    memset(widx, -1, sizeof widx);
     int nwant = 0;
     for (int st = 0; st < 2; st++) {
         for (int sl = 0; sl < 32; sl++) {
@@ -2327,6 +2647,7 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
                 Wgl2Sampler *ws = (Wgl2Sampler *)sd->backend;
                 if (ws) smp = ws->gl_id;
             }
+            widx[unit] = (int8_t)nwant;
             want[nwant].unit = unit;
             want[nwant].wt = wt;
             want[nwant].smp = smp;
@@ -2348,8 +2669,7 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
     {
         int lim = g_gl2.max_tex_units < 32 ? g_gl2.max_tex_units : 32;
         for (int unit = 0; unit < lim; unit++) {
-            int idx = -1;
-            for (int i = 0; i < nwant; i++) if (want[i].unit == unit) { idx = i; break; }
+            int idx = (int)widx[unit];
             const int known = (g_gl2.tu_known >> unit) & 1u;
             if (idx >= 0) {
                 Wgl2Tex *wt = want[idx].wt;
@@ -2426,31 +2746,45 @@ typedef struct Wgl2IntExpSlot {
     uint64_t addr;
     uint64_t off;
     uint64_t size;
+    uint64_t vhash;
     uint32_t stride;
     uint32_t fmt;
-    uint32_t gen;
+    uint32_t comps;
+    uint32_t type;
+    uint32_t valid;
 } Wgl2IntExpSlot;
-static Wgl2IntExpSlot s_int_exp[16];
-static int s_int_exp_rr = 0;
+#define WGL2_INT_EXP_N 16384u
+static Wgl2IntExpSlot s_int_exp[WGL2_INT_EXP_N];
+
+static uint32_t wgl2_int_exp_index(uint64_t addr, uint64_t off, uint64_t size, uint32_t stride,
+                                    uint32_t fmt, uint32_t comps, uint32_t type) {
+    uint64_t k = addr ^ (off * 0x9E3779B97F4A7C15ull) ^ (size * 0xC2B2AE3D27D4EB4Full);
+    k ^= ((uint64_t)stride << 20) ^ ((uint64_t)fmt << 40) ^ ((uint64_t)comps << 48) ^ ((uint64_t)type << 50);
+    k ^= k >> 33; k *= 0xff51afd7ed558ccdull; k ^= k >> 33;
+    return (uint32_t)k & (WGL2_INT_EXP_N - 1u);
+}
 
 static void wgl2_invalidate_int_exp(uint64_t addr, uint64_t size) {
     uint64_t end = addr + size;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < WGL2_INT_EXP_N; i++) {
         Wgl2IntExpSlot *s = &s_int_exp[i];
-        if (s->gen && s->addr < end && addr < s->addr + s->size) s->gen = 0;
+        if (s->valid && s->addr < end && addr < s->addr + s->size) s->valid = 0;
     }
 }
 
 static bool wgl2_expand_int_attrib(const NvnBufRange *vb, uint64_t byte_off, uint32_t stride,
-                                   uint32_t fmt, const Wgl2AttribFmt *af, GLuint *out_buf) {
+                                   uint32_t fmt, const Wgl2AttribFmt *af, uint64_t vhash, GLuint *out_buf) {
     if (stride == 0u || byte_off >= vb->size) return false;
-    for (int i = 0; i < 16; i++) {
-        Wgl2IntExpSlot *s = &s_int_exp[i];
-        if (s->buf && s->gen == g_gl2.upload_gen && s->addr == vb->address && s->off == byte_off &&
-            s->size == vb->size && s->stride == stride && s->fmt == fmt) {
-            *out_buf = s->buf;
-            return true;
-        }
+    uint32_t comps = af->comps;
+    Wgl2IntExpSlot *s = &s_int_exp[wgl2_int_exp_index(vb->address, byte_off, vb->size, stride, fmt,
+                                                    comps, (uint32_t)af->type)];
+    // Same vertex buffer bytes and same attribute layout: the expanded copy is still valid.
+    if (s->valid && s->buf && vhash && s->vhash == vhash && s->addr == vb->address && s->off == byte_off &&
+        s->size == vb->size && s->stride == stride && s->fmt == fmt && s->comps == comps &&
+        s->type == (uint32_t)af->type) {
+        g_b_exp_hit++;
+        *out_buf = s->buf;
+        return true;
     }
     uint64_t avail = vb->size - byte_off;
     uint64_t nverts = (avail + (uint64_t)stride - 1ull) / (uint64_t)stride;
@@ -2460,64 +2794,97 @@ static bool wgl2_expand_int_attrib(const NvnBufRange *vb, uint64_t byte_off, uin
     float *out = (float *)malloc(nfloats * sizeof(float));
     if (!out) return false;
     const uint8_t *base = (const uint8_t *)g_cptr(vb->address) + byte_off;
-    uint32_t comps = af->comps;
-    for (uint64_t v = 0; v < nverts; v++) {
-        const uint8_t *p = base + v * (uint64_t)stride;
-        uint8_t tmp[64];
-        uint64_t vstart = v * (uint64_t)stride;
-        if (vstart + (uint64_t)stride > avail) {
-            size_t have = (size_t)(avail - vstart);
-            if (have > sizeof tmp) have = sizeof tmp;
-            memset(tmp, 0, sizeof tmp);
-            memcpy(tmp, p, have);
-            p = tmp;
-        }
-        float *o = out + v * 4u;
-        for (uint32_t c = 0; c < 4u; c++) {
-            uint32_t bits;
-            if (c >= comps) {
-                bits = (c == 3u) ? 0x3f800000u : 0u;
-            } else if (af->type == GL_SHORT) {
-                int16_t t; memcpy(&t, p + c * 2u, 2u);
-                bits = (uint32_t)(int32_t)t;
-            } else if (af->type == GL_UNSIGNED_SHORT) {
-                uint16_t t; memcpy(&t, p + c * 2u, 2u);
-                bits = (uint32_t)t;
-            } else if (af->type == GL_BYTE) {
-                bits = (uint32_t)(int32_t)(int8_t)p[c];
-            } else if (af->type == GL_UNSIGNED_BYTE) {
-                bits = (uint32_t)p[c];
-            } else if (af->type == GL_INT) {
-                int32_t t; memcpy(&t, p + c * 4u, 4u);
-                bits = (uint32_t)t;
-            } else if (af->type == GL_UNSIGNED_INT) {
-                uint32_t t; memcpy(&t, p + c * 4u, 4u);
-                bits = t;
-            } else if (af->type == GL_UNSIGNED_INT_2_10_10_10_REV) {
-                uint32_t t; memcpy(&t, p, 4u);
-                bits = (c == 3u) ? ((t >> 30) & 3u) : ((t >> (c * 10u)) & 0x3FFu);
-            } else {
-                bits = 0u;
+    uint32_t type = (uint32_t)af->type;
+    if (type == GL_SHORT || type == GL_UNSIGNED_SHORT) {
+        int sgn = (type == GL_SHORT);
+        for (uint64_t v = 0; v < nverts; v++) {
+            uint64_t vstart = v * (uint64_t)stride;
+            const uint8_t *p = base + vstart;
+            uint8_t tmp[8];
+            if (vstart + 8ull > avail) {
+                size_t have = (size_t)(avail - vstart);
+                if (have > 8u) have = 8u;
+                memset(tmp, 0, 8);
+                memcpy(tmp, p, have);
+                p = tmp;
             }
-            memcpy(&o[c], &bits, 4u);
+            int16_t a0, a1, a2, a3;
+            memcpy(&a0, p + 0, 2); memcpy(&a1, p + 2, 2);
+            memcpy(&a2, p + 4, 2); memcpy(&a3, p + 6, 2);
+            // Output words are the RAW integer bit patterns (the shaders read
+            // them with as_u()/as_f() on a float input), not numeric floats.
+            uint32_t w4[4];
+            w4[0] = sgn ? (uint32_t)(int32_t)a0 : (uint32_t)(uint16_t)a0;
+            w4[1] = comps > 1u ? (sgn ? (uint32_t)(int32_t)a1 : (uint32_t)(uint16_t)a1) : 0u;
+            w4[2] = comps > 2u ? (sgn ? (uint32_t)(int32_t)a2 : (uint32_t)(uint16_t)a2) : 0u;
+            w4[3] = comps > 3u ? (sgn ? (uint32_t)(int32_t)a3 : (uint32_t)(uint16_t)a3) : 0x3f800000u;
+            memcpy(out + v * 4u, w4, 16u);
+        }
+    } else {
+        for (uint64_t v = 0; v < nverts; v++) {
+            const uint8_t *p = base + v * (uint64_t)stride;
+            uint8_t tmp[64];
+            uint64_t vstart = v * (uint64_t)stride;
+            if (vstart + (uint64_t)stride > avail) {
+                size_t have = (size_t)(avail - vstart);
+                if (have > sizeof tmp) have = sizeof tmp;
+                memset(tmp, 0, sizeof tmp);
+                memcpy(tmp, p, have);
+                p = tmp;
+            }
+            float *o = out + v * 4u;
+            for (uint32_t c = 0; c < 4u; c++) {
+                uint32_t bits;
+                if (c >= comps) {
+                    bits = (c == 3u) ? 0x3f800000u : 0u;
+                } else if (type == GL_BYTE) {
+                    bits = (uint32_t)(int32_t)(int8_t)p[c];
+                } else if (type == GL_UNSIGNED_BYTE) {
+                    bits = (uint32_t)p[c];
+                } else if (type == GL_INT) {
+                    int32_t t; memcpy(&t, p + c * 4u, 4u);
+                    bits = (uint32_t)t;
+                } else if (type == GL_UNSIGNED_INT) {
+                    uint32_t t; memcpy(&t, p + c * 4u, 4u);
+                    bits = t;
+                } else if (type == GL_UNSIGNED_INT_2_10_10_10_REV) {
+                    uint32_t t; memcpy(&t, p, 4u);
+                    bits = (c == 3u) ? ((t >> 30) & 3u) : ((t >> (c * 10u)) & 0x3FFu);
+                } else {
+                    bits = 0u;
+                }
+                memcpy(&o[c], &bits, 4u);
+            }
         }
     }
-    int slot = s_int_exp_rr++ & 15;
-    Wgl2IntExpSlot *s = &s_int_exp[slot];
-    if (!s->buf) glGenBuffers(1, &s->buf);
+    if (!s->buf) { glGenBuffers(1, &s->buf); s_asig_epoch++; }
     if (!s->buf) { free(out); return false; }
-    glBindBuffer(GL_ARRAY_BUFFER, s->buf);
+    wgl2_bind_buf(GL_ARRAY_BUFFER, s->buf);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(nfloats * sizeof(float)), out, GL_STREAM_DRAW);
     free(out);
     s->addr = vb->address; s->off = byte_off; s->size = vb->size;
-    s->stride = stride; s->fmt = fmt; s->gen = g_gl2.upload_gen;
+    s->stride = stride; s->fmt = fmt; s->vhash = vhash;
+    s->comps = comps; s->type = type;
+    s->valid = 1;
     g_b_buf_calls++;
-    g_b_buf_bytes += nfloats * sizeof(float);
+    g_b_buf_bytes += (uint64_t)nfloats * sizeof(float);
+    g_b_exp_new++;
     *out_buf = s->buf;
     return true;
 }
 
+static void wgl2_attrib_disable(int i) {
+    uint32_t bit = 1u << i;
+    if (s_att.enabled & bit) {
+        glDisableVertexAttribArray((GLuint)i);
+        s_att.enabled &= ~bit;
+    }
+    s_att.ok &= ~bit;
+}
+
 static void wgl2_setup_attribs(float base_vtx) {
+    if (wgl2_attr_sig_match(base_vtx)) { g_b_asig_hit++; return; }
+    g_b_asig_miss++;
     for (int i = 0; i < 16; i++) {
         bool have = (i < R.nattrib);
         uint32_t raw = have ? R.attribs[i] : 0u;
@@ -2528,12 +2895,12 @@ static void wgl2_setup_attribs(float base_vtx) {
         memset(&af, 0, sizeof af);
         if (have && fmt != 0u) af = wgl2_map_attrib_format(fmt);
         if (!have || fmt == 0u || !af.valid || stream >= 16u || (int)stream >= R.nstream) {
-            glDisableVertexAttribArray((GLuint)i);
+            wgl2_attrib_disable(i);
             continue;
         }
         NvnBufRange vb = R.vbos[stream];
         if (!vb.address || vb.size == 0ull || !wgl2_guest_ok(vb.address, vb.size)) {
-            glDisableVertexAttribArray((GLuint)i);
+            wgl2_attrib_disable(i);
             continue;
         }
         uint32_t stride = R.streams[stream][0];
@@ -2542,28 +2909,51 @@ static void wgl2_setup_attribs(float base_vtx) {
         uint64_t shift = (divisor == 0u && base_vtx != 0.0f) ? (uint64_t)base_vtx * (uint64_t)stride : 0ull;
         uint64_t byte_off = (uint64_t)off + shift;
         if (byte_off >= vb.size) {
-            glDisableVertexAttribArray((GLuint)i);
+            wgl2_attrib_disable(i);
             continue;
         }
         GLuint buf = wgl2_upload_buf_slot(&g_gl2.vbo_bufs[stream], vb.address, vb.size);
-        if (!buf) { glDisableVertexAttribArray((GLuint)i); continue; }
+        if (!buf) { wgl2_attrib_disable(i); continue; }
         if (af.integer) {
             GLuint ebuf = 0;
-            if (wgl2_expand_int_attrib(&vb, byte_off, stride, fmt, &af, &ebuf)) {
-                glBindBuffer(GL_ARRAY_BUFFER, ebuf);
-                glVertexAttribPointer((GLuint)i, 4, GL_FLOAT, GL_FALSE, 16, (const void *)0);
+            uint64_t vh = wgl2_stream_hash(vb.address, vb.size);
+            if (wgl2_expand_int_attrib(&vb, byte_off, stride, fmt, &af, vh, &ebuf)) {
+                buf = ebuf;
+                af.comps = 4; af.type = GL_FLOAT; af.normalized = 0;
+                stride = 16u; byte_off = 0ull;
             } else {
-                glDisableVertexAttribArray((GLuint)i);
+                wgl2_attrib_disable(i);
                 continue;
             }
-        } else {
-            glBindBuffer(GL_ARRAY_BUFFER, buf);
-            glVertexAttribPointer((GLuint)i, (GLint)af.comps, af.type, af.normalized ? GL_TRUE : GL_FALSE,
-                                  (GLsizei)stride, (const void *)(uintptr_t)byte_off);
         }
-        glEnableVertexAttribArray((GLuint)i);
-        glVertexAttribDivisor((GLuint)i, divisor);
+        const uint32_t bit = 1u << i;
+        const int32_t norm = af.normalized ? 1 : 0;
+        const int same_ptr = (s_att.ok & bit) && s_att.buf[i] == buf && s_att.size[i] == (int32_t)af.comps &&
+                             s_att.type[i] == (int32_t)af.type && s_att.norm[i] == norm &&
+                             s_att.stride[i] == (int32_t)stride && s_att.off[i] == (int32_t)byte_off;
+        if (!same_ptr) {
+            wgl2_bind_buf(GL_ARRAY_BUFFER, buf);
+            glVertexAttribPointer((GLuint)i, (GLint)af.comps, af.type, norm ? GL_TRUE : GL_FALSE,
+                                  (GLsizei)stride, (const void *)(uintptr_t)byte_off);
+            s_att.buf[i] = buf; s_att.size[i] = (int32_t)af.comps; s_att.type[i] = (int32_t)af.type;
+            s_att.norm[i] = norm; s_att.stride[i] = (int32_t)stride;
+            s_att.off[i] = (int32_t)byte_off;
+            // The instance divisor is per-attribute VAO state, independent of
+            // the bound buffer: it does NOT need to be re-sent when only the
+            // pointer source changes.
+            s_att.ok |= bit;
+        }
+        if (!(s_att.enabled & bit)) {
+            glEnableVertexAttribArray((GLuint)i);
+            s_att.enabled |= bit;
+        }
+        if (!(s_att.div_ok & bit) || s_att.div[i] != (int32_t)divisor) {
+            glVertexAttribDivisor((GLuint)i, divisor);
+            s_att.div[i] = (int32_t)divisor;
+            s_att.div_ok |= bit;
+        }
     }
+    wgl2_attr_sig_store(base_vtx);
 }
 
 static void wgl2_apply_gl_state(void) {
@@ -2576,77 +2966,63 @@ static void wgl2_apply_gl_state(void) {
     int rt_w = g_gl2.rt_w > 0 ? g_gl2.rt_w : g_gl2.canvas_w;
     int rt_h = g_gl2.rt_h > 0 ? g_gl2.rt_h : g_gl2.canvas_h;
 
+    Wgl2GlKey k;
+    memset(&k, 0, sizeof k);
+    k.fbo = (int32_t)g_gl2.cur_fbo;
     if (R.nvp > 0) {
         float x = R.viewports[0][0], y = R.viewports[0][1], w = R.viewports[0][2], h = R.viewports[0][3];
         if (w <= 0.0f) w = (float)rt_w;
         if (h <= 0.0f) h = (float)rt_h;
         int gy = yflip ? (int)((float)rt_h - (y + h)) : (int)y;
-        glViewport((GLint)x, (GLint)gy, (GLsizei)(w > 0.0f ? w : 1.0f), (GLsizei)(h > 0.0f ? h : 1.0f));
+        k.vp[0] = (int32_t)x; k.vp[1] = gy;
+        k.vp[2] = (int32_t)(w > 0.0f ? w : 1.0f); k.vp[3] = (int32_t)(h > 0.0f ? h : 1.0f);
     } else {
-        glViewport(0, 0, rt_w, rt_h);
+        k.vp[0] = 0; k.vp[1] = 0; k.vp[2] = rt_w; k.vp[3] = rt_h;
     }
     if (R.nsc > 0) {
         int32_t sx = R.scissors[0][0], sy = R.scissors[0][1], sw = R.scissors[0][2], sh = R.scissors[0][3];
         if (sw > 0 && sh > 0) {
-            int gy = yflip ? (rt_h - (sy + sh)) : sy;
-            glEnable(GL_SCISSOR_TEST);
-            glScissor(sx, gy, sw, sh);
-        } else {
-            glDisable(GL_SCISSOR_TEST);
+            k.sc_on = 1;
+            k.sc[0] = sx; k.sc[1] = yflip ? (rt_h - (sy + sh)) : sy; k.sc[2] = sw; k.sc[3] = sh;
         }
-    } else {
-        glDisable(GL_SCISSOR_TEST);
     }
-
     // Depth range
     float dr0 = R.depth_range[0], dr1 = R.depth_range[1];
     if (dr0 == 0.0f && dr1 == 0.0f) { dr0 = 0.0f; dr1 = 1.0f; }
-    glDepthRange((GLclampf)dr0, (GLclampf)dr1);
-
+    memcpy(&k.dr[0], &dr0, 4u);
+    memcpy(&k.dr[1], &dr1, 4u);
     // Depth state
-    int ds_en = (R.ds_state[0] != 0u) ? 1 : 0;
-    int ds_wr = (R.ds_state[1] != 0u) ? 1 : 0;
-    GLenum dfunc = wgl2_map_compare(R.ds_state[2]);
-    if (ds_en) { glEnable(GL_DEPTH_TEST); glDepthFunc(dfunc); } else glDisable(GL_DEPTH_TEST);
-    glDepthMask(ds_wr ? GL_TRUE : GL_FALSE);
-
+    k.ds_en = (R.ds_state[0] != 0u) ? 1 : 0;
+    k.ds_mask = (R.ds_state[1] != 0u) ? 1 : 0;
+    k.ds_func = (int32_t)wgl2_map_compare(R.ds_state[2]);
     // Stencil state
     bool has_stencil = R.rt_depth && (nvn_format_has_stencil(R.rt_depth->format) ||
                         (R.rt_has_dview && (R.rt_dview.setmask & 4u) && nvn_format_has_stencil(R.rt_dview.format)));
-    if (R.ds_state[3] != 0u && has_stencil) {
-        glEnable(GL_STENCIL_TEST);
+    bool st_on = (R.ds_state[3] != 0u && has_stencil);
+    k.st_en = st_on ? 1 : 0;
+    if (st_on) {
         uint8_t cmp = R.ds_state[4];
-        GLenum front_cmp = wgl2_map_compare(cmp & 0xFu);
-        GLenum back_cmp  = wgl2_map_compare((cmp >> 4) & 0xFu);
-        glStencilFuncSeparate(GL_FRONT, front_cmp, (GLint)R.stencil_ref[0], (GLuint)R.stencil_mask[0]);
-        glStencilFuncSeparate(GL_BACK,  back_cmp,  (GLint)R.stencil_ref[1], (GLuint)R.stencil_mask[1]);
-        // ops packing: ops = ds[5] | ds[6]<<8 | ds[7]<<16; front: (ops & 0x7) sfail? Layout from gx2:
-        // front: sfail=(ops>>8)&0xF, dpfail=(ops>>4)&0xF, dppass=(ops)&0xF? gx2: map(ops>>8), map(ops>>4), map(ops&0xF)
+        k.st_fcmp = (int32_t)wgl2_map_compare(cmp & 0xFu);
+        k.st_bcmp = (int32_t)wgl2_map_compare((cmp >> 4) & 0xFu);
+        k.st_fref = (int32_t)R.stencil_ref[0];
+        k.st_bref = (int32_t)R.stencil_ref[1];
+        k.st_fmask = (int32_t)R.stencil_mask[0];
+        k.st_bmask = (int32_t)R.stencil_mask[1];
+        // front: sfail=(ops>>8), dpfail=(ops>>4), dppass=ops; back: sfail=(ops>>20), dpfail=(ops>>16), dppass=(ops>>12)
         uint32_t ops = (uint32_t)R.ds_state[5] | ((uint32_t)R.ds_state[6] << 8) | ((uint32_t)R.ds_state[7] << 16);
-        // gx2 passes: front (sfail=(ops>>8), dpfail=(ops>>4), dppass=ops); back (sfail=(ops>>20), dpfail=(ops>>16), dppass=(ops>>12))
-        glStencilOpSeparate(GL_FRONT, wgl2_map_stencil_op((uint8_t)((ops >> 8) & 0xFu)),
-                            wgl2_map_stencil_op((uint8_t)((ops >> 4) & 0xFu)),
-                            wgl2_map_stencil_op((uint8_t)(ops & 0xFu)));
-        glStencilOpSeparate(GL_BACK,  wgl2_map_stencil_op((uint8_t)((ops >> 20) & 0xFu)),
-                            wgl2_map_stencil_op((uint8_t)((ops >> 16) & 0xFu)),
-                            wgl2_map_stencil_op((uint8_t)((ops >> 12) & 0xFu)));
-        glStencilMaskSeparate(GL_FRONT, (GLuint)R.stencil_vmask[0]);
-        glStencilMaskSeparate(GL_BACK,  (GLuint)R.stencil_vmask[1]);
-    } else {
-        glDisable(GL_STENCIL_TEST);
+        k.st_fop[0] = (int32_t)wgl2_map_stencil_op((uint8_t)((ops >> 8) & 0xFu));
+        k.st_fop[1] = (int32_t)wgl2_map_stencil_op((uint8_t)((ops >> 4) & 0xFu));
+        k.st_fop[2] = (int32_t)wgl2_map_stencil_op((uint8_t)(ops & 0xFu));
+        k.st_bop[0] = (int32_t)wgl2_map_stencil_op((uint8_t)((ops >> 20) & 0xFu));
+        k.st_bop[1] = (int32_t)wgl2_map_stencil_op((uint8_t)((ops >> 16) & 0xFu));
+        k.st_bop[2] = (int32_t)wgl2_map_stencil_op((uint8_t)((ops >> 12) & 0xFu));
+        k.st_fvmask = (int32_t)R.stencil_vmask[0];
+        k.st_bvmask = (int32_t)R.stencil_vmask[1];
     }
 
-    // NVN color state is per render target: ColorState[0] bit t enables blending for
-    // target t, BlendState[t] holds target t's factors and nibble t of
-    // ChannelMaskState is target t's write mask.  WebGL2 has one color mask and one
-    // blend state for all draw buffers, so:
-    //   - target with mask nibble 0 -> not drawn (GL_NONE)
-    //   - partial masks (not 0xF): the first partial target's nibble becomes the
-    //     shared glColorMask; targets with a different partial nibble are not drawn
-    //   - blending: on if any drawn target blends, using the first blending target's
-    //     state; in an MRT draw where some targets blend and others do not, the
-    //     targets that differ from target 0 are not drawn (logged once)
-    // Window / single render target draws use target 0's blend enable and state.
+    // NVN color state is per render target (see the original notes):
+    // ColorState[0] bit t enables blending for target t, BlendState[t] holds
+    // target t's factors and nibble t of ChannelMaskState its write mask.
     const uint32_t cs0 = R.color_state[0];
     const int nrt = (g_gl2.cur_fbo != 0 && R.rt_n > 1 && R.rt_n <= 8) ? R.rt_n : 0;
     uint32_t cms[8];
@@ -2679,59 +3055,141 @@ static void wgl2_apply_gl_state(void) {
     }
     const uint8_t blend_mask = (nrt > 0) ? (uint8_t)((cs0 & 0xFFu) & draw_mask)
                                          : (uint8_t)((cs0 & 1u) ? 1u : 0u);
-    glBlendColor(R.blend_color[0], R.blend_color[1], R.blend_color[2], R.blend_color[3]);
+    k.cmask = (int32_t)cm;
+    k.blend_en = (blend_mask != 0u) ? 1 : 0;
     if (blend_mask != 0u) {
         int src = 0;
         while (src < 7 && !(blend_mask & (1u << src))) src++;
         const uint8_t *bt = R.blend[src];
-        glEnable(GL_BLEND);
-        glBlendFuncSeparate(wgl2_map_blend_factor(bt[1]), wgl2_map_blend_factor(bt[2]),
-                            wgl2_map_blend_factor(bt[3]), wgl2_map_blend_factor(bt[4]));
-        glBlendEquationSeparate(wgl2_map_blend_equation(bt[5]), wgl2_map_blend_equation(bt[6]));
-    } else {
-        glDisable(GL_BLEND);
+        k.bsrc = (int32_t)wgl2_map_blend_factor(bt[1]);
+        k.bdst = (int32_t)wgl2_map_blend_factor(bt[2]);
+        k.bsrcA = (int32_t)wgl2_map_blend_factor(bt[3]);
+        k.bdstA = (int32_t)wgl2_map_blend_factor(bt[4]);
+        k.beq = (int32_t)wgl2_map_blend_equation(bt[5]);
+        k.beqA = (int32_t)wgl2_map_blend_equation(bt[6]);
     }
-    glColorMask((cm & 1u) ? GL_TRUE : GL_FALSE, (cm & 2u) ? GL_TRUE : GL_FALSE,
-                (cm & 4u) ? GL_TRUE : GL_FALSE, (cm & 8u) ? GL_TRUE : GL_FALSE);
+    memcpy(&k.bcol[0], &R.blend_color[0], 4u);
+    memcpy(&k.bcol[1], &R.blend_color[1], 4u);
+    memcpy(&k.bcol[2], &R.blend_color[2], 4u);
+    memcpy(&k.bcol[3], &R.blend_color[3], 4u);
+    k.nrt = nrt;
+    k.draw_mask = (int32_t)draw_mask;
+    k.rt_dm = (int32_t)R.rt_draw_mask;
+    k.cur_dm = (int32_t)g_gl2.cur_draw_mask;
+    // Cull / front face / polygon offset
+    uint8_t cull = R.poly_state[0];
+    k.cull_en = (cull != 0u) ? 1 : 0;
+    k.cull_face = (int32_t)(cull == 1u ? GL_FRONT : (cull == 2u ? GL_BACK : GL_FRONT_AND_BACK));
+    bool front_ccw = (R.poly_state[1] != 0u);
+    k.front = (int32_t)(front_ccw ? GL_CCW : GL_CW);
+    bool po = (R.poly_state[3] & 4u) != 0u; // fill mode offset bit
+    k.po_en = po ? 1 : 0;
+    if (po) {
+        float po0 = R.poly_offset[0], po1 = R.poly_offset[1];
+        memcpy(&k.po[0], &po0, 4u);
+        memcpy(&k.po[1], &po1, 4u);
+    }
+    k.a2c = R.ms.a2c ? 1 : 0;
+
+    if (s_glk_ok && memcmp(&k, &s_glk, sizeof k) == 0) return;
+#define WGL2_KEY_DIFF(f0, f1) (!s_glk_ok || k.f0 != s_glk.f0 || k.f1 != s_glk.f1)
+#define WGL2_MEM_DIFF(f) (!s_glk_ok || memcmp(k.f, s_glk.f, sizeof k.f) != 0)
+
+    if (WGL2_MEM_DIFF(vp)) glViewport(k.vp[0], k.vp[1], k.vp[2], k.vp[3]);
+    if (!s_glk_ok || k.sc_on != s_glk.sc_on) {
+        if (k.sc_on) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+    }
+    if (k.sc_on && (!s_glk_ok || k.sc_on != s_glk.sc_on || WGL2_MEM_DIFF(sc))) {
+        glScissor(k.sc[0], k.sc[1], k.sc[2], k.sc[3]);
+    }
+    {
+        float d0, d1;
+        memcpy(&d0, &k.dr[0], 4u);
+        memcpy(&d1, &k.dr[1], 4u);
+        if (WGL2_MEM_DIFF(dr)) glDepthRange((GLclampf)d0, (GLclampf)d1);
+    }
+    if (!s_glk_ok || k.ds_en != s_glk.ds_en) {
+        if (k.ds_en) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+    }
+    if (!s_glk_ok || k.ds_en != s_glk.ds_en || k.ds_func != s_glk.ds_func) glDepthFunc((GLenum)k.ds_func);
+    if (!s_glk_ok || k.ds_mask != s_glk.ds_mask) glDepthMask(k.ds_mask ? GL_TRUE : GL_FALSE);
+    if (!s_glk_ok || k.st_en != s_glk.st_en) {
+        if (k.st_en) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+    }
+    if (k.st_en && (!s_glk_ok || k.st_en != s_glk.st_en || k.st_fcmp != s_glk.st_fcmp || k.st_bcmp != s_glk.st_bcmp ||
+                    k.st_fref != s_glk.st_fref || k.st_bref != s_glk.st_bref ||
+                    k.st_fmask != s_glk.st_fmask || k.st_bmask != s_glk.st_bmask)) {
+        glStencilFuncSeparate(GL_FRONT, (GLenum)k.st_fcmp, (GLint)k.st_fref, (GLuint)k.st_fmask);
+        glStencilFuncSeparate(GL_BACK,  (GLenum)k.st_bcmp, (GLint)k.st_bref, (GLuint)k.st_bmask);
+    }
+    if (k.st_en && (!s_glk_ok || k.st_en != s_glk.st_en || WGL2_MEM_DIFF(st_fop))) {
+        glStencilOpSeparate(GL_FRONT, (GLenum)k.st_fop[0], (GLenum)k.st_fop[1], (GLenum)k.st_fop[2]);
+    }
+    if (k.st_en && (!s_glk_ok || k.st_en != s_glk.st_en || WGL2_MEM_DIFF(st_bop))) {
+        glStencilOpSeparate(GL_BACK, (GLenum)k.st_bop[0], (GLenum)k.st_bop[1], (GLenum)k.st_bop[2]);
+    }
+    if (k.st_en && (!s_glk_ok || k.st_en != s_glk.st_en || k.st_fvmask != s_glk.st_fvmask)) {
+        glStencilMaskSeparate(GL_FRONT, (GLuint)k.st_fvmask);
+    }
+    if (k.st_en && (!s_glk_ok || k.st_en != s_glk.st_en || k.st_bvmask != s_glk.st_bvmask)) {
+        glStencilMaskSeparate(GL_BACK, (GLuint)k.st_bvmask);
+    }
+    if (WGL2_MEM_DIFF(bcol)) {
+        float b0, b1, b2, b3;
+        memcpy(&b0, &k.bcol[0], 4u); memcpy(&b1, &k.bcol[1], 4u);
+        memcpy(&b2, &k.bcol[2], 4u); memcpy(&b3, &k.bcol[3], 4u);
+        glBlendColor(b0, b1, b2, b3);
+    }
+    if (!s_glk_ok || k.blend_en != s_glk.blend_en) {
+        if (k.blend_en) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+    }
+    if (k.blend_en && (!s_glk_ok || k.blend_en != s_glk.blend_en ||
+                       k.bsrc != s_glk.bsrc || k.bdst != s_glk.bdst || k.bsrcA != s_glk.bsrcA || k.bdstA != s_glk.bdstA)) {
+        glBlendFuncSeparate((GLenum)k.bsrc, (GLenum)k.bdst, (GLenum)k.bsrcA, (GLenum)k.bdstA);
+    }
+    if (k.blend_en && (!s_glk_ok || k.blend_en != s_glk.blend_en || k.beq != s_glk.beq || k.beqA != s_glk.beqA)) {
+        glBlendEquationSeparate((GLenum)k.beq, (GLenum)k.beqA);
+    }
+    if (!s_glk_ok || k.cmask != s_glk.cmask) {
+        glColorMask((k.cmask & 1) ? GL_TRUE : GL_FALSE, (k.cmask & 2) ? GL_TRUE : GL_FALSE,
+                    (k.cmask & 4) ? GL_TRUE : GL_FALSE, (k.cmask & 8) ? GL_TRUE : GL_FALSE);
+    }
     if (nrt > 0) {
-        GLenum bufs[8];
-        uint8_t dm = 0u;
-        for (int i = 0; i < nrt; i++) {
-            const bool on = (draw_mask & (1u << i)) != 0u;
-            if (on) dm |= (uint8_t)(1u << i);
-            bufs[i] = on ? (GLenum)(GL_COLOR_ATTACHMENT0 + i) : GL_NONE;
-        }
+        uint8_t dm = draw_mask;
         if (dm != R.rt_draw_mask || g_gl2.cur_draw_mask != dm) {
+            GLenum bufs[8];
+            for (int i = 0; i < nrt; i++) {
+                bufs[i] = (dm & (1u << i)) ? (GLenum)(GL_COLOR_ATTACHMENT0 + i) : GL_NONE;
+            }
             glDrawBuffers(nrt, bufs);
             g_gl2.cur_draw_mask = dm;
             R.rt_draw_mask = dm;
         }
     }
-    // Cull / front face / polygon offset
-    uint8_t cull = R.poly_state[0];
-    if (cull != 0u) {
-        glEnable(GL_CULL_FACE);
-        glCullFace(cull == 1u ? GL_FRONT : (cull == 2u ? GL_BACK : GL_FRONT_AND_BACK));
-    } else {
-        glDisable(GL_CULL_FACE);
+    if (!s_glk_ok || k.cull_en != s_glk.cull_en) {
+        if (k.cull_en) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
     }
-    bool front_ccw = (R.poly_state[1] != 0u);
-    glFrontFace(front_ccw ? GL_CCW : GL_CW);
-    bool po = (R.poly_state[3] & 4u) != 0u; // fill mode offset bit
-    if (po) {
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(R.poly_offset[0], R.poly_offset[1]);
-    } else {
-        glDisable(GL_POLYGON_OFFSET_FILL);
+    if (k.cull_en && (!s_glk_ok || k.cull_en != s_glk.cull_en || k.cull_face != s_glk.cull_face)) {
+        glCullFace((GLenum)k.cull_face);
     }
-
-    // Alpha-to-coverage
-    if (R.ms.a2c) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-    else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-
-    // Primitive restart: fixed-index restart is ALWAYS enabled in WebGL2, and
-    // PRIMITIVE_RESTART_FIXED_INDEX is not a valid enable/disable capability in
-    // WebGL2 (glEnable/glDisable would raise INVALID_ENUM). Nothing to do here.
+    if (!s_glk_ok || k.front != s_glk.front) glFrontFace((GLenum)k.front);
+    if (!s_glk_ok || k.po_en != s_glk.po_en) {
+        if (k.po_en) glEnable(GL_POLYGON_OFFSET_FILL); else glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+    if (k.po_en && (!s_glk_ok || k.po_en != s_glk.po_en || WGL2_MEM_DIFF(po))) {
+        float p0, p1;
+        memcpy(&p0, &k.po[0], 4u);
+        memcpy(&p1, &k.po[1], 4u);
+        glPolygonOffset(p0, p1);
+    }
+    if (!s_glk_ok || k.a2c != s_glk.a2c) {
+        if (k.a2c) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+        else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    }
+#undef WGL2_KEY_DIFF
+#undef WGL2_MEM_DIFF
+    s_glk = k;
+    s_glk_ok = true;
 }
 
 // Expand QUADS (NVN prim 7) / QUAD_STRIP (NVN prim 8) to a triangle index list.
@@ -2764,23 +3222,52 @@ static uint32_t *wgl2_expand_quads(const uint32_t *in_idx, uint32_t first, uint3
     return out;
 }
 
-// Upload expanded indices to the streaming quad index buffer and draw triangles.
-static bool wgl2_draw_expanded(const uint32_t *idx, uint32_t total, int32_t base_vtx,
+// Expanded quad index buffers are cached by the content of the source index list:
+// repeated draws of the same quad list skip the expansion, malloc and upload.
+typedef struct Wgl2QuadSlot {
+    uint64_t key;
+    GLuint   buf;
+    uint32_t total;
+    uint32_t used;
+} Wgl2QuadSlot;
+#define WGL2_QUAD_N 16384u
+static Wgl2QuadSlot s_quad[WGL2_QUAD_N];
+
+static Wgl2QuadSlot *wgl2_quad_slot(uint64_t key) {
+    uint64_t k = key ^ (key >> 33);
+    k *= 0xff51afd7ed558ccdull;
+    k ^= k >> 33;
+    return &s_quad[(uint32_t)k & (WGL2_QUAD_N - 1u)];
+}
+
+static bool wgl2_draw_quad_ibo(GLuint ibo, uint32_t total, int32_t base_vtx,
                                uint32_t inst_cnt, uint32_t base_inst) {
-    if (!idx || total == 0u) return false;
-    if (!g_gl2.quad_ibo) glGenBuffers(1, &g_gl2.quad_ibo);
-    if (!g_gl2.quad_ibo) return false;
-    wgl2_apply_gl_state();
+    if (!ibo || total == 0u) return false;
+    { double t0_ = emscripten_get_now(); wgl2_apply_gl_state(); g_b_qstate_ms += emscripten_get_now() - t0_; }
     if (g_gl2.cur_fbo == 0 && R.rt_n == 0 && !R.rt_depth) return false;
-    wgl2_setup_attribs((float)base_vtx);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_gl2.quad_ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)total * sizeof(uint32_t)),
-                 idx, GL_STREAM_DRAW);
+    { double t0_ = emscripten_get_now(); wgl2_setup_attribs((float)base_vtx); g_b_qattr_ms += emscripten_get_now() - t0_; }
+    wgl2_bind_buf(GL_ELEMENT_ARRAY_BUFFER, ibo);
     uint32_t inst = inst_cnt ? inst_cnt : 1u;
     if (base_inst != 0u) wgl2_log_once(6u, "DrawElementsInstanced baseInstance ignored");
-    if (inst > 1u) glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)total, GL_UNSIGNED_INT, (const void *)0, (GLsizei)inst);
-    else glDrawElements(GL_TRIANGLES, (GLsizei)total, GL_UNSIGNED_INT, (const void *)0);
+    { double t0_ = emscripten_get_now();
+      if (inst > 1u) glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)total, GL_UNSIGNED_INT, (const void *)0, (GLsizei)inst);
+      else glDrawElements(GL_TRIANGLES, (GLsizei)total, GL_UNSIGNED_INT, (const void *)0);
+      g_b_gldraw_ms += emscripten_get_now() - t0_; }
     return true;
+}
+
+static bool wgl2_draw_expanded_store(Wgl2QuadSlot *qs, uint64_t key, const uint32_t *idx, uint32_t total,
+                                     int32_t base_vtx, uint32_t inst_cnt, uint32_t base_inst) {
+    if (!qs || !idx || total == 0u) return false;
+    if (!qs->buf) glGenBuffers(1, &qs->buf);
+    if (!qs->buf) return false;
+    wgl2_bind_buf(GL_ELEMENT_ARRAY_BUFFER, qs->buf);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)total * sizeof(uint32_t)), idx, GL_STREAM_DRAW);
+    g_b_buf_calls++;
+    g_b_buf_bytes += (uint64_t)total * sizeof(uint32_t);
+    qs->key = key; qs->total = total; qs->used = 1;
+    g_b_quad_new++;
+    return wgl2_draw_quad_ibo(qs->buf, total, base_vtx, inst_cnt, base_inst);
 }
 
 static void wgl2_cap_chk_err(const char *where) {
@@ -2825,6 +3312,7 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
         wgl2_log_once(1u, "draw without graphics program (VS+FS), skipped");
         return;
     }
+    double pt0 = emscripten_get_now();
     Wgl2Program *wp = wgl2_get_program(R.program_vs, R.program_fs, stages);
     if (!wp || !wp->gl_prog) {
         wgl2_log_once(2u, "program link failed, draw skipped");
@@ -2835,7 +3323,8 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
         return;
     }
     if (!g_dbg.first_rt0 && R.rt_n > 0) g_dbg.first_rt0 = R.rt_color[0];
-    glUseProgram(wp->gl_prog);
+    wgl2_use_program(wp->gl_prog);
+    g_b_prog_ms += emscripten_get_now() - pt0;
     g_cap_last_h = h; g_cap_vs = wp->vs_hash; g_cap_fs = wp->fs_hash;
     int do_cap_draw = 0, do_cap_big = 0;
     if (g_cap) {
@@ -2867,12 +3356,17 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
         }
     }
     g_cap_dbg_bind = do_cap_draw || do_cap_big;
-    wgl2_bind_resources(wp);
+    { double bt0 = emscripten_get_now(); wgl2_bind_resources(wp); g_b_bind_ms += emscripten_get_now() - bt0; }
     g_cap_dbg_bind = 0;
     if (wp->alpha_loc >= 0) {
         uint32_t at = (uint32_t)R.color_state[2];
         float af = (at != 0u && at != 8u) ? (float)at : 0.0f;
-        glUniform2f(wp->alpha_loc, af, R.alpha_ref);
+        static GLuint s_at_prog; static GLint s_at_loc = -1;
+        static float s_at_f = -1.0f, s_at_ref = -1.0f;
+        if (s_at_prog != wp->gl_prog || s_at_loc != wp->alpha_loc || s_at_f != af || s_at_ref != R.alpha_ref) {
+            glUniform2f(wp->alpha_loc, af, R.alpha_ref);
+            s_at_prog = wp->gl_prog; s_at_loc = wp->alpha_loc; s_at_f = af; s_at_ref = R.alpha_ref;
+        }
         if (af > 0.0f) wgl2_log_once(15u, "alpha test on: fragment discard by ColorState alpha function");
     }
     if (g_dbg.draw_logs < 64u || do_cap_draw || do_cap_big) {
@@ -2970,20 +3464,33 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
         const CmdDrawArraysRec *da = (const CmdDrawArraysRec *)h;
         if (da->count == 0u) return;
         if (is_quads) {
-            uint32_t total = 0u;
-            uint32_t *idx = wgl2_expand_quads(NULL, da->first, da->count, nvn_prim, &total);
-            bool drew = wgl2_draw_expanded(idx, total, 0, da->inst_cnt, da->base_inst);
-            free(idx);
+            double qt0 = emscripten_get_now();
+            uint64_t qkey = 0x5A5A5A5A5A5A5A5Aull ^ ((uint64_t)da->first * 0x9E3779B97F4A7C15ull) ^
+                            ((uint64_t)da->count << 32) ^ (uint64_t)nvn_prim;
+            Wgl2QuadSlot *qs = wgl2_quad_slot(qkey);
+            bool drew = false;
+            if (qs->used && qs->key == qkey && qs->buf && qs->total) {
+                g_b_quad_hit++;
+                drew = wgl2_draw_quad_ibo(qs->buf, qs->total, 0, da->inst_cnt, da->base_inst);
+            } else {
+                uint32_t total = 0u;
+                uint32_t *idx = wgl2_expand_quads(NULL, da->first, da->count, nvn_prim, &total);
+                drew = wgl2_draw_expanded_store(qs, qkey, idx, total, 0, da->inst_cnt, da->base_inst);
+                free(idx);
+            }
+            g_b_quad_ms += emscripten_get_now() - qt0;
             wgl2_cap_chk_err("quads_arr");
             if (drew) { R.draws_this_batch++; g_gl2.st_draws++; }
             return;
         }
-        wgl2_apply_gl_state();
-        wgl2_setup_attribs(0.0f);
+        { double st0 = emscripten_get_now(); wgl2_apply_gl_state(); g_b_state_ms += emscripten_get_now() - st0; }
+        { double at0 = emscripten_get_now(); wgl2_setup_attribs(0.0f); g_b_attr_ms += emscripten_get_now() - at0; }
         uint32_t inst = da->inst_cnt ? da->inst_cnt : 1u;
         if (da->base_inst != 0u) wgl2_log_once(4u, "DrawArraysInstanced baseInstance ignored");
-        if (inst > 1u) glDrawArraysInstanced(mode, (GLint)da->first, (GLsizei)da->count, (GLsizei)inst);
-        else glDrawArrays(mode, (GLint)da->first, (GLsizei)da->count);
+        { double gt0 = emscripten_get_now();
+          if (inst > 1u) glDrawArraysInstanced(mode, (GLint)da->first, (GLsizei)da->count, (GLsizei)inst);
+          else glDrawArrays(mode, (GLint)da->first, (GLsizei)da->count);
+          g_b_gldraw_ms += emscripten_get_now() - gt0; }
         wgl2_cap_chk_err("draw_arr");
         R.draws_this_batch++;
         g_gl2.st_draws++;
@@ -3002,55 +3509,52 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
             return;
         }
         if (is_quads) {
-            // Expand the guest index list into triangles.
-            uint32_t *raw = (uint32_t *)malloc((size_t)de->count * sizeof(uint32_t));
-            if (!raw) return;
-            const uint8_t *src = (const uint8_t *)g_cptr(de->idx_addr);
-            for (uint32_t i = 0; i < de->count; i++) {
-                if (elem_sz == 4u) { uint32_t v; memcpy(&v, src + (size_t)i * 4u, 4u); raw[i] = v; }
-                else if (elem_sz == 2u) { uint16_t v; memcpy(&v, src + (size_t)i * 2u, 2u); raw[i] = v; }
-                else raw[i] = src[i];
+            double qt0 = emscripten_get_now();
+            const uint8_t *isrc = (const uint8_t *)g_cptr(de->idx_addr);
+            uint64_t ibytes = (uint64_t)de->count * (uint64_t)elem_sz;
+            double qht0_ = emscripten_get_now();
+            uint64_t ih = wgl2_mem_hash(isrc, ibytes);
+            g_b_hash_ms += emscripten_get_now() - qht0_;
+            g_b_hash_b += ibytes;
+            uint64_t qkey = ih ^ ((uint64_t)de->count * 0x9E3779B97F4A7C15ull) ^
+                            ((uint64_t)nvn_prim << 56) ^ ((uint64_t)elem_sz << 48) ^ 0xA5A5A5A5A5A5A5A5ull;
+            Wgl2QuadSlot *qs = wgl2_quad_slot(qkey);
+            bool drew = false;
+            if (qs->used && qs->key == qkey && qs->buf && qs->total) {
+                g_b_quad_hit++;
+                drew = wgl2_draw_quad_ibo(qs->buf, qs->total, (int32_t)de->base_vtx, de->inst_cnt, de->base_inst);
+            } else {
+                // Expand the guest index list into triangles.
+                uint32_t *raw = (uint32_t *)malloc((size_t)de->count * sizeof(uint32_t));
+                if (!raw) return;
+                for (uint32_t i = 0; i < de->count; i++) {
+                    if (elem_sz == 4u) { uint32_t v; memcpy(&v, isrc + (size_t)i * 4u, 4u); raw[i] = v; }
+                    else if (elem_sz == 2u) { uint16_t v; memcpy(&v, isrc + (size_t)i * 2u, 2u); raw[i] = v; }
+                    else raw[i] = isrc[i];
+                }
+                uint32_t total = 0u;
+                uint32_t *idx = wgl2_expand_quads(raw, 0u, de->count, nvn_prim, &total);
+                free(raw);
+                drew = wgl2_draw_expanded_store(qs, qkey, idx, total, (int32_t)de->base_vtx, de->inst_cnt, de->base_inst);
+                free(idx);
             }
-            uint32_t total = 0u;
-            uint32_t *idx = wgl2_expand_quads(raw, 0u, de->count, nvn_prim, &total);
-            free(raw);
-            bool drew = wgl2_draw_expanded(idx, total, (int32_t)de->base_vtx, de->inst_cnt, de->base_inst);
-            free(idx);
+            g_b_quad_ms += emscripten_get_now() - qt0;
             wgl2_cap_chk_err("quads_elem");
             if (drew) { R.draws_this_batch++; g_gl2.st_draws++; }
             return;
         }
-        // Cache index buffers in a small static ring keyed by (addr,count,idx_nvn,gen)
-        static struct { GLuint buf; uint64_t addr; uint32_t count; uint32_t itype; uint32_t gen; } s_ibo[8];
-        static int s_ibo_rr = 0;
-        GLuint ibo = 0;
-        for (int i = 0; i < 8; i++) {
-            if (s_ibo[i].buf && s_ibo[i].gen == g_gl2.upload_gen && s_ibo[i].addr == de->idx_addr &&
-                s_ibo[i].count == de->count && s_ibo[i].itype == idx_nvn) {
-                ibo = s_ibo[i].buf;
-                break;
-            }
-        }
-        if (!ibo) {
-            int slot = s_ibo_rr++ & 7;
-            if (!s_ibo[slot].buf) glGenBuffers(1, &s_ibo[slot].buf);
-            ibo = s_ibo[slot].buf;
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)ib_bytes, g_cptr(de->idx_addr), GL_STREAM_DRAW);
-            s_ibo[slot].addr = de->idx_addr;
-            s_ibo[slot].count = de->count;
-            s_ibo[slot].itype = idx_nvn;
-            s_ibo[slot].gen = g_gl2.upload_gen;
-        }
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-        wgl2_apply_gl_state();
+        GLuint ibo = wgl2_stream_buf(GL_ELEMENT_ARRAY_BUFFER, de->idx_addr, ib_bytes);
+        if (!ibo) return;
+        { double st0 = emscripten_get_now(); wgl2_apply_gl_state(); g_b_state_ms += emscripten_get_now() - st0; }
         if (g_gl2.cur_fbo == 0 && R.rt_n == 0 && !R.rt_depth) return;
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
-        wgl2_setup_attribs((float)de->base_vtx);
+        wgl2_bind_buf(GL_ELEMENT_ARRAY_BUFFER, ibo);
+        { double at0 = emscripten_get_now(); wgl2_setup_attribs((float)de->base_vtx); g_b_attr_ms += emscripten_get_now() - at0; }
         uint32_t inst = de->inst_cnt ? de->inst_cnt : 1u;
         if (de->base_inst != 0u) wgl2_log_once(6u, "DrawElementsInstanced baseInstance ignored");
-        if (inst > 1u) glDrawElementsInstanced(mode, (GLsizei)de->count, itype, (const void *)0, (GLsizei)inst);
-        else glDrawElements(mode, (GLsizei)de->count, itype, (const void *)0);
+        { double gt0 = emscripten_get_now();
+          if (inst > 1u) glDrawElementsInstanced(mode, (GLsizei)de->count, itype, (const void *)0, (GLsizei)inst);
+          else glDrawElements(mode, (GLsizei)de->count, itype, (const void *)0);
+          g_b_gldraw_ms += emscripten_get_now() - gt0; }
         wgl2_cap_chk_err("draw_elem");
         R.draws_this_batch++;
         g_gl2.st_draws++;
@@ -3061,6 +3565,7 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
 // Clear / copy handlers
 // ============================================================================
 static void wgl2_clear_color(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized || !R.render_enable) return;
     int idx = (int)r->x[0];
     uint32_t cmask = (uint32_t)r->x[2] & 0xFu;
@@ -3137,6 +3642,7 @@ static void wgl2_clear_color(const CmdRec *r) {
 }
 
 static void wgl2_clear_depth_stencil(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized || !R.render_enable) return;
     if (!R.rt_depth) return;
     wgl2_bind_current_rt();
@@ -3180,6 +3686,7 @@ static void wgl2_clear_depth_stencil(const CmdRec *r) {
 }
 
 static void wgl2_clear_texture(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized) return;
     const NvnClearTexRec *ct = (const NvnClearTexRec *)r->extra;
     if (!ct->tex) return;
@@ -3187,7 +3694,7 @@ static void wgl2_clear_texture(const CmdRec *r) {
     if (!wt) return;
     if (wt->dirty || !wt->allocated) wgl2_upload_tex(ct->tex, wt);
     if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    wgl2_bind_fbo(g_gl2.scratch_fbo);
     uint32_t level = (ct->has_view && (ct->view.setmask & 1u)) ? ct->view.base_level : 0u;
     uint32_t layer = (ct->has_view && (ct->view.setmask & 2u)) ? ct->view.min_layer : 0u;
     GLenum att = wt->is_depth ? (wt->is_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT)
@@ -3260,6 +3767,7 @@ static void wgl2_clear_texture(const CmdRec *r) {
 }
 
 static void wgl2_copy_b2t(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized) return;
     const NvnTexRefRec *tr = (const NvnTexRefRec *)r->extra;
     if (!tr->tex || !r->x[0]) return;
@@ -3306,6 +3814,7 @@ static void wgl2_copy_b2t(const CmdRec *r) {
 }
 
 static void wgl2_copy_t2b(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized) return;
     const NvnTexRefRec *tr = (const NvnTexRefRec *)r->extra;
     uint64_t dst_addr = r->x[3];
@@ -3314,7 +3823,7 @@ static void wgl2_copy_t2b(const CmdRec *r) {
     if (!wt) return;
     if (wt->dirty || !wt->allocated) wgl2_upload_tex(tr->tex, wt);
     if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+    wgl2_bind_fbo(g_gl2.scratch_fbo);
     uint32_t level = (tr->has_view && (tr->view.setmask & 1u)) ? tr->view.base_level : 0u;
     uint32_t layer = (tr->has_view && (tr->view.setmask & 2u)) ? tr->view.min_layer : 0u;
     GLenum att = wt->is_depth ? (wt->is_stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT) : GL_COLOR_ATTACHMENT0;
@@ -3359,6 +3868,7 @@ static void wgl2_copy_t2b(const CmdRec *r) {
 }
 
 static void wgl2_copy_t2t(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized) return;
     const NvnTexRefRec *tr = (const NvnTexRefRec *)r->extra; // 2 entries
     const NvnTexRefRec *src = &tr[0];
@@ -3405,12 +3915,13 @@ static void wgl2_copy_t2t(const CmdRec *r) {
                       dx, dy, dx + (int32_t)dw2, dy + (int32_t)dh2,
                       (sw->is_depth || dw->is_depth) ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    wgl2_bind_fbo(0);
     g_gl2.cur_fbo_valid = false;
     R.rt_dirty = true;
 }
 
 static void wgl2_downsample(const CmdRec *r) {
+    wgl2_gls_reset();
     if (!g_gl2.initialized) return;
     const NvnTexRefRec *tr = (const NvnTexRefRec *)r->extra;
     NvnTexRefRec src = tr[0], dst = tr[1];
@@ -3967,12 +4478,16 @@ static void wgl2_replay_list(uint64_t handle, int depth) {
             }
             break;
         }
-        case CMD_DRAW_ARRAYS:
+        case CMD_DRAW_ARRAYS: {
+            double dt0 = emscripten_get_now();
             wgl2_execute_draw(h, false);
-            break;
-        case CMD_DRAW_ELEMENTS:
+            g_b_draw_ms += emscripten_get_now() - dt0;
+            break; }
+        case CMD_DRAW_ELEMENTS: {
+            double dt0 = emscripten_get_now();
             wgl2_execute_draw(h, true);
-            break;
+            g_b_draw_ms += emscripten_get_now() - dt0;
+            break; }
         case CMD_DRAW_ARRAYS_INDIRECT: {
             const CmdRec *r = (const CmdRec *)p;
             uint64_t ind = r->x[1];
@@ -4112,9 +4627,16 @@ void backend_execute_batch(const uint64_t *handles, int count) {
     if (g_gl2.initialized) {
         g_gl2.upload_gen++;
         if (g_gl2.upload_gen == 0u) g_gl2.upload_gen = 1u;
+        wgl2_gls_reset();
         R.draws_this_batch = 0;
         g_dbg.first_rt0 = NULL;
         g_b_buf_calls = g_b_buf_bytes = g_b_tex_calls = g_b_tex_bytes = g_b_prog_builds = 0;
+        memset(g_b_cb, 0, sizeof g_b_cb); g_b_inval_n = g_b_inval_b = 0;
+        g_b_draw_ms = g_b_bind_ms = g_b_state_ms = g_b_attr_ms = 0.0;
+        g_b_quad_ms = g_b_gldraw_ms = g_b_prog_ms = 0.0;
+        g_b_exp_hit = g_b_exp_new = g_b_quad_hit = g_b_quad_new = g_b_hash_b = 0;
+        g_b_asig_hit = g_b_asig_miss = 0;
+        g_b_hash_ms = g_b_bind_ubo_ms = g_b_qstate_ms = g_b_qattr_ms = 0.0;
         if (g_cap) wgl2_cap_chk_err("prebatch");
         g_b_rt_changes = 0;
         double cap_t0 = emscripten_get_now();
@@ -4127,6 +4649,30 @@ void backend_execute_batch(const uint64_t *handles, int count) {
         wgl2_cap_pass_end("batchend");
         {
             double cap_ms = emscripten_get_now() - cap_t0;
+            g_gl2.perf_replay_ms += cap_ms;
+            g_gl2.perf_buf_calls += g_b_buf_calls;
+            g_gl2.perf_buf_bytes += g_b_buf_bytes;
+            g_gl2.perf_draw_ms += g_b_draw_ms;
+            g_gl2.perf_bind_ms += g_b_bind_ms;
+            g_gl2.perf_state_ms += g_b_state_ms;
+            g_gl2.perf_attr_ms += g_b_attr_ms;
+            for (int ci = 0; ci < 5; ci++) g_gl2.perf_cb[ci] += g_b_cb[ci];
+            g_gl2.perf_inval_n += g_b_inval_n;
+            g_gl2.perf_inval_b += g_b_inval_b;
+            g_gl2.perf_quad_ms += g_b_quad_ms;
+            g_gl2.perf_gldraw_ms += g_b_gldraw_ms;
+            g_gl2.perf_prog_ms += g_b_prog_ms;
+            g_gl2.perf_quad_hit += g_b_quad_hit;
+            g_gl2.perf_quad_new += g_b_quad_new;
+            g_gl2.perf_exp_hit += g_b_exp_hit;
+            g_gl2.perf_exp_new += g_b_exp_new;
+            g_gl2.perf_hash_mb += (double)g_b_hash_b / 1048576.0;
+            g_gl2.perf_hash_ms += g_b_hash_ms;
+            g_gl2.perf_bind_ubo_ms += g_b_bind_ubo_ms;
+            g_gl2.perf_qstate_ms += g_b_qstate_ms;
+            g_gl2.perf_qattr_ms += g_b_qattr_ms;
+            g_gl2.perf_asig_hit += g_b_asig_hit;
+            g_gl2.perf_asig_miss += g_b_asig_miss;
             if (R.draws_this_batch >= 100u && g_big_logs < 12u) {
                 g_big_logs++;
                 LOG("[cap] big#%u draws=%u ms=%.1f bufup=%llu/%.2fMB texup=%llu/%.2fMB progs=%llu rt=%u\n",
@@ -4205,6 +4751,7 @@ void backend_execute_batch(const uint64_t *handles, int count) {
 
 void backend_present(NvnTexture *tex, const int crop[4]) {
     (void)crop;
+    wgl2_gls_reset();
     g_gl2.last_present_tex = tex;
     if (nvn_frame_graph_active()) {
         nvn_frame_graph_present(tex);
@@ -4221,7 +4768,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         }
         if (g_gl2.canvas_w <= 0) g_gl2.canvas_w = 1280;
         if (g_gl2.canvas_h <= 0) g_gl2.canvas_h = 720;
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        wgl2_bind_fbo(0);
         glDisable(GL_SCISSOR_TEST);
         glViewport(0, 0, g_gl2.canvas_w, g_gl2.canvas_h);
         glDisable(GL_DEPTH_TEST);
@@ -4237,7 +4784,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
                 g_dbg.present_logs++;
                 if (cap_pres) g_cap_presents++;
                 if (!g_gl2.scratch_fbo) glGenFramebuffers(1, &g_gl2.scratch_fbo);
-                glBindFramebuffer(GL_FRAMEBUFFER, g_gl2.scratch_fbo);
+                wgl2_bind_fbo(g_gl2.scratch_fbo);
                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, wt->gl_id, 0);
                 GLenum rdb = GL_COLOR_ATTACHMENT0;
                 glReadBuffer(rdb);
@@ -4269,7 +4816,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
                     (double)q2[0], (double)q2[1], (double)q2[2],
                     (unsigned)re, (unsigned)g_nvn_window_origin, g_gl2.canvas_w, g_gl2.canvas_h,
                     (unsigned long long)g_gl2.st_draws, (unsigned long long)g_gl2.st_clears);
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                wgl2_bind_fbo(0);
                 g_gl2.cur_fbo_valid = false;
                 R.rt_dirty = true;
             }
@@ -4277,7 +4824,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         if (wt && wt->gl_id && g_gl2.present_prog) {
             if (wt->dirty || !wt->allocated) wgl2_upload_tex(tex, wt);
             wgl2_tex_units_reset();
-            glUseProgram(g_gl2.present_prog);
+            wgl2_use_program(g_gl2.present_prog);
             glActiveTexture(GL_TEXTURE0);
             glBindSampler(0, 0);
             glBindTexture(wt->gl_target, wt->gl_id);
@@ -4295,7 +4842,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
             glClearColor(0.05f, 0.07f, 0.11f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        wgl2_bind_fbo(0);
         g_gl2.cur_fbo = 0;
         g_gl2.cur_fbo_valid = false;
         R.rt_dirty = true;
@@ -4340,11 +4887,35 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         g_gl2.perf_frames++;
         if ((g_gl2.perf_frames % 30u) == 0u) {
             uint64_t dn = g_gl2.st_draws;
-            LOG("[gl2perf] f=%u frame_ms=%.1f commit_ms=%.1f draws=%u tu_ops=%.1f tu_refs=%.1f\n",
+            LOG("[gl2perf] f=%u frame_ms=%.1f commit_ms=%.1f draws=%u tu_ops=%.1f tu_refs=%.1f replay_ms=%.1f bufup=%.0f bufmb=%.2f draw_ms=%.1f bind_ms=%.1f st_ms=%.1f at_ms=%.2f quad_ms=%.1f gld_ms=%.2f prog_ms=%.2f qh=%llu qn=%llu eh=%llu en=%llu hash=%.2fMB hash_ms=%.1f ubo_ms=%.1f qst_ms=%.1f qat_ms=%.1f cb=%llu/%llu/%llu/%llu/%llu inv=%llu/%.2fMB asig=%llu/%llu\n",
                 g_gl2.perf_frames, pdt, g_gl2.perf_commit_ms, (unsigned)((dn - g_gl2.perf_last_draws) / 30u),
-                (double)s_tu_binds / 30.0, (double)s_tu_refs / 30.0);
+                (double)s_tu_binds / 30.0, (double)s_tu_refs / 30.0,
+                g_gl2.perf_replay_ms / 30.0, (double)g_gl2.perf_buf_calls / 30.0,
+                (double)g_gl2.perf_buf_bytes / 1048576.0 / 30.0,
+                g_gl2.perf_draw_ms / 30.0, g_gl2.perf_bind_ms / 30.0, g_gl2.perf_state_ms / 30.0, g_gl2.perf_attr_ms / 30.0,
+                g_gl2.perf_quad_ms / 30.0, g_gl2.perf_gldraw_ms / 30.0, g_gl2.perf_prog_ms / 30.0,
+                (unsigned long long)g_gl2.perf_quad_hit, (unsigned long long)g_gl2.perf_quad_new,
+                (unsigned long long)g_gl2.perf_exp_hit, (unsigned long long)g_gl2.perf_exp_new,
+                g_gl2.perf_hash_mb / 30.0,
+                g_gl2.perf_hash_ms / 30.0, g_gl2.perf_bind_ubo_ms / 30.0,
+                g_gl2.perf_qstate_ms / 30.0, g_gl2.perf_qattr_ms / 30.0,
+                (unsigned long long)g_gl2.perf_cb[0], (unsigned long long)g_gl2.perf_cb[1], (unsigned long long)g_gl2.perf_cb[2],
+                (unsigned long long)g_gl2.perf_cb[3], (unsigned long long)g_gl2.perf_cb[4],
+                (unsigned long long)g_gl2.perf_inval_n, (double)g_gl2.perf_inval_b / 1048576.0,
+                (unsigned long long)g_gl2.perf_asig_hit, (unsigned long long)g_gl2.perf_asig_miss);
             g_gl2.perf_last_draws = dn;
             s_tu_binds = 0; s_tu_refs = 0;
+            g_gl2.perf_replay_ms = 0.0; g_gl2.perf_buf_calls = 0; g_gl2.perf_buf_bytes = 0;
+            g_gl2.perf_draw_ms = g_gl2.perf_bind_ms = g_gl2.perf_state_ms = g_gl2.perf_attr_ms = 0.0;
+            memset(g_gl2.perf_cb, 0, sizeof g_gl2.perf_cb);
+            g_gl2.perf_inval_n = g_gl2.perf_inval_b = 0;
+            g_gl2.perf_quad_ms = g_gl2.perf_gldraw_ms = g_gl2.perf_prog_ms = 0.0;
+            g_gl2.perf_quad_hit = g_gl2.perf_quad_new = 0;
+            g_gl2.perf_exp_hit = g_gl2.perf_exp_new = 0;
+            g_gl2.perf_hash_mb = 0.0;
+            g_gl2.perf_hash_ms = g_gl2.perf_bind_ubo_ms = 0.0;
+            g_gl2.perf_qstate_ms = g_gl2.perf_qattr_ms = 0.0;
+            g_gl2.perf_asig_hit = g_gl2.perf_asig_miss = 0;
         }
     }
     extern void vi_notify_vsync(void);

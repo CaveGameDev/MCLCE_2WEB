@@ -17,9 +17,10 @@
 //   C              Switch Y: crafting
 //   Arrow keys     D-pad (menu navigation)
 //   Escape         Switch Plus: pause menu.  Esc while the pointer is locked
-//                  releases the mouse and sends one pause press; Esc again
-//                  with the pointer free sends the pause press (Back to Game)
-//                  and locks the pointer when no click happened in between
+//                  releases the mouse itself (document.exitPointerLock) and
+//                  sends one pause press; Esc again with the pointer free
+//                  sends the pause press (Back to Game) and locks the pointer
+//                  when no click happened in between
 //   Tab            Switch Minus: player list
 //   Z / R          shoulder L / R: cycle the hotbar, switch menu tabs
 //   F5             Switch left-stick click: camera perspective
@@ -39,9 +40,12 @@
 //   - A click on the game canvas only sends a Switch touch tap at that point.
 //     It never grabs the pointer, so every menu stays clickable with the
 //     cursor.
-//   - The pointer is locked again by Esc in the pause menu (Back to Game) or
-//     by MCInput.requestLock().  setLockOnClick(true) also locks on a click
-//     (the click still taps).
+//   - The pointer is locked again in the game view by pressing W/A/S/D, by Esc
+//     in the pause menu (Back to Game), or with MCInput.requestLock().
+//     The unlock is done by the page, not by the browser's Esc handler, because
+//     Chrome refuses to re-lock right after a browser Esc.
+//   - If a lock request is refused (pointerlockerror), the next W/A/S/D press
+//     tries again.
 //   - While locked: movement drives the right stick (camera), left button = ZR
 //     (attack / mine), right button = ZL (use / place), wheel = cycle the
 //     hotbar (down = next slot, up = previous slot).
@@ -94,7 +98,7 @@
   // ---- configuration / state -----------------------------------------------
   var enabled = true;
   var useGamepad = true;
-  var lockOnClick = false;        // true: a click on the canvas also locks the pointer (and still taps)
+  var lockOnClick = false;        // true: a click on the game view also locks the pointer (off: menus stay clickable)
   var lastOut = null;             // last state object handed to the C side (keeps the release position)
   var deadzone = 0.15;
   var keyMap = {};
@@ -113,6 +117,8 @@
   var lockSelfExit = false;    // exitLock() was called by us (not the user)
   var escPulse = 0;            // Esc keydown already queued the pause press
   var escCanRelock = false;    // Esc unlocked the pointer and no tap followed: next Esc = Back to Game + lock
+  var escPulseUntil = 0;       // time until which the unlock pulse was already sent
+  var relockFallback = false;  // a lock request failed: the next click / WASD press locks
   var pulseBtn = -1;           // synthetic one-shot button pulse
   var pulseUntil = 0;
   var fwdGapUntil = 0;         // forward axis forced to 0 until this time
@@ -212,7 +218,7 @@
       // user gesture); a refusal is not a release by the user, so unlockedByUser
       // stays as it is: clicks keep tapping.
       if (p && typeof p.then === 'function') {
-        p.then(settle, settle);
+        p.then(settle, function () { settle(); relockFallback = true; });
       } else {
         settle();
       }
@@ -244,6 +250,7 @@
       lockSelfExit = false;
       escPulse = 0;
       escCanRelock = false;
+      relockFallback = false;
     } else {
       // Released by the user (Esc) or by the page: unlocked mouse drags = touch.
       unlockedByUser = true;
@@ -258,6 +265,7 @@
         // and arm the "Back to Game" relock.
         pulsePlus();
         escCanRelock = true;
+        escPulseUntil = nowMs() + 300;
       }
       lockSelfExit = false;
       escPulse = 0;
@@ -372,30 +380,37 @@
       return;
     }
     if (code === 'Escape' && pointerLocked) {
-      // Esc releases the pointer lock (the browser does that): one pause press.
-      // A held Esc (auto-repeat) must not send more presses.
+      // Esc releases the pointer lock: one pause press.  The page releases the
+      // lock itself (exitLock) so the browser does not arm its Esc re-lock
+      // cooldown, and preventDefault keeps newer Chrome versions from handling
+      // Esc twice.  A held Esc (auto-repeat) must not send more presses.
       if (e.preventDefault) e.preventDefault();
       if (e.repeat) return;
       pressed[code] = true;
       escPulse = 1;
       escCanRelock = true;
       pulsePlus();
+      exitLock();
       return;
     }
     if (code === 'Escape' && !pointerLocked) {
       // Free cursor: Esc is "Back to Game" from the pause menu.  It sends one
       // pause press (closes the menu) and locks the pointer again, but only when
       // the menu was opened by Esc and no click happened since: a click inside
-      // the game menus never locks the pointer.
+      // the game menus never locks the pointer.  When the menu was not opened
+      // by Esc, this Esc opens it and arms the next one.
       if (e.preventDefault) e.preventDefault();
       if (e.repeat) return;
       if (!pressed[code]) {
         pressed[code] = true;
         setKeyBit(code, true);
+        if (nowMs() < escPulseUntil) return;   // unlock handler already pulsed
         pulsePlus();
         if (escCanRelock) {
           escCanRelock = false;
           requestLock();
+        } else {
+          escCanRelock = true;
         }
       }
       return;
@@ -404,6 +419,15 @@
       pressed[code] = true;
       setKeyBit(code, true);
       onKeyFirstPress(code);
+      if (relockFallback || !escCanRelock) {
+        if (!pointerLocked && (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD')) {
+          // A movement key press is a user gesture the browser accepts for
+          // pointer lock: take the mouse again when walking in the game view.
+          // While a menu opened with Esc is open (escCanRelock), do not lock.
+          relockFallback = false;
+          requestLock();
+        }
+      }
       var mm = keyMap[code];
       if (mm && mm.axis === 'ly' && mm.dir > 0) {
         var tnow = nowMs();
@@ -466,18 +490,18 @@
       if (!isCanvasTarget(e.target)) return;
       if (e.button === 0) {
         // A click on the game only taps (touch) the game.  It never grabs the
-        // mouse: menus need the cursor.  The pointer locks again on Esc from
-        // the pause menu (Back to Game) or with MCInput.requestLock().
+        // mouse: menus need the cursor.  The pointer locks again on W/A/S/D in
+        // the game view, on Esc in the pause menu (Back to Game), or with
+        // MCInput.requestLock().
         escCanRelock = false;
         if (lockOnClick) requestLock();
+        touchSource = 'mouse';   // onPointerUp must find this tap and release it
         mouseDragTouch = true;
         touchDown = true;
         setTouchClientXY(e);
-      } else if (e.button === 2) {
-        mouseBtns |= 2;
-      } else if (e.button === 1) {
-        mouseBtns |= 4;
       }
+      // Right and middle buttons do nothing while the cursor is free (menus
+      // use touch only); they act as ZL / pick block while the pointer is locked.
     } else {
       if (e.button === 0) mouseBtns |= 1;
       else if (e.button === 2) mouseBtns |= 2;
@@ -516,6 +540,7 @@
     if (mouseDragTouch && touchSource === 'mouse' && e.button === 0) {
       // A click that never moved is a tap; a drag ends where the pointer is.
       setTouchClientXY(e);
+      touchDown = false;
       clearTouch();
     }
   }
@@ -794,6 +819,7 @@
     target.addEventListener('dblclick', onDblClick, true);
     if (typeof document !== 'undefined') {
       document.addEventListener('pointerlockchange', onPointerLockChange, false);
+      document.addEventListener('pointerlockerror', function () { lockPending = false; relockFallback = true; }, false);
       document.addEventListener('visibilitychange', onVisibility, false);
     }
   }
