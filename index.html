@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Minecraft: Nintendo Switch Edition</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 14px/1.4 system-ui, sans-serif; }
+    body { display: flex; align-items: center; justify-content: center; }
+    #load-err { color: #f66; white-space: pre-wrap; max-width: 80ch; padding: 16px; }
+  </style>
+</head>
+<body>
+  <div id="load-msg">Loading Minecraft: Nintendo Switch Edition&hellip;</div>
+  <div id="load-err" hidden></div>
+  <script>
+  /* Loader: fetches parts/manifest.json and the 10 MiB chunks in parts/, writes
+   * them into a fresh document (document.open/write), then closes it.  The
+   * loader page and its code are replaced by the parsed game HTML. */
+  (async function () {
+    'use strict';
+    var msg = document.getElementById('load-msg');
+    var errEl = document.getElementById('load-err');
+    function fail(e) {
+      var t = 'Load failed: ' + (e && e.message ? e.message : e);
+      if (msg) msg.hidden = true;
+      if (errEl) { errEl.hidden = false; errEl.textContent = t; }
+      try { console.error('[loader] ' + t); } catch (e2) {}
+    }
+    try {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('this browser has no DecompressionStream; use a current Chrome, Edge or Firefox');
+      }
+      var mres = await fetch('parts/manifest.json', { cache: 'no-store' });
+      if (!mres.ok) throw new Error('parts/manifest.json: HTTP ' + mres.status);
+      var m = await mres.json();
+      if (!m || !Array.isArray(m.parts) || !m.parts.length) throw new Error('bad parts/manifest.json');
+      var dec = new TextDecoder('utf-8');
+      var got = 0;
+      // Replace the loader document with a new one; everything below is the game HTML.
+      document.open();
+      for (var i = 0; i < m.parts.length; i++) {
+        var part = m.parts[i];
+        var r = await fetch('parts/' + part.file, { cache: 'no-store' });
+        if (!r.ok) throw new Error('parts/' + part.file + ': HTTP ' + r.status);
+        var buf = new Uint8Array(await r.arrayBuffer());
+        if (part.size != null && buf.length !== part.size) {
+          throw new Error('parts/' + part.file + ': got ' + buf.length + ' bytes, expected ' + part.size);
+        }
+        got += buf.length;
+        document.write(dec.decode(buf, { stream: i < m.parts.length - 1 }));
+      }
+      document.write(dec.decode());
+      if (m.totalBytes != null && got !== m.totalBytes) {
+        throw new Error('size mismatch: got ' + got + ' bytes, expected ' + m.totalBytes);
+      }
+      document.close();
+    } catch (e) {
+      try { document.close(); } catch (e2) {}
+      fail(e);
+    }
+  })();
+  </script>
+</body>
+</html>
