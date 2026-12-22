@@ -4,62 +4,47 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Minecraft: Nintendo Switch Edition</title>
-  <style>
-    html, body { margin: 0; height: 100%; background: #000; color: #ccc; font: 14px/1.4 system-ui, sans-serif; }
-    body { display: flex; align-items: center; justify-content: center; }
-    #load-err { color: #f66; white-space: pre-wrap; max-width: 80ch; padding: 16px; }
-  </style>
+  <link rel="stylesheet" href="shell/ui.css" />
 </head>
 <body>
-  <div id="load-msg">Loading Minecraft: Nintendo Switch Edition&hellip;</div>
-  <div id="load-err" hidden></div>
-  <script>
-  /* Loader: fetches parts/manifest.json and the 10 MiB chunks in parts/, writes
-   * them into a fresh document (document.open/write), then closes it.  The
-   * loader page and its code are replaced by the parsed game HTML. */
-  (async function () {
-    'use strict';
-    var msg = document.getElementById('load-msg');
-    var errEl = document.getElementById('load-err');
-    function fail(e) {
-      var t = 'Load failed: ' + (e && e.message ? e.message : e);
-      if (msg) msg.hidden = true;
-      if (errEl) { errEl.hidden = false; errEl.textContent = t; }
-      try { console.error('[loader] ' + t); } catch (e2) {}
-    }
-    try {
-      if (typeof DecompressionStream === 'undefined') {
-        throw new Error('this browser has no DecompressionStream; use a current Chrome, Edge or Firefox');
-      }
-      var mres = await fetch('parts/manifest.json', { cache: 'no-store' });
-      if (!mres.ok) throw new Error('parts/manifest.json: HTTP ' + mres.status);
-      var m = await mres.json();
-      if (!m || !Array.isArray(m.parts) || !m.parts.length) throw new Error('bad parts/manifest.json');
-      var dec = new TextDecoder('utf-8');
-      var got = 0;
-      // Replace the loader document with a new one; everything below is the game HTML.
-      document.open();
-      for (var i = 0; i < m.parts.length; i++) {
-        var part = m.parts[i];
-        var r = await fetch('parts/' + part.file, { cache: 'no-store' });
-        if (!r.ok) throw new Error('parts/' + part.file + ': HTTP ' + r.status);
-        var buf = new Uint8Array(await r.arrayBuffer());
-        if (part.size != null && buf.length !== part.size) {
-          throw new Error('parts/' + part.file + ': got ' + buf.length + ' bytes, expected ' + part.size);
-        }
-        got += buf.length;
-        document.write(dec.decode(buf, { stream: i < m.parts.length - 1 }));
-      }
-      document.write(dec.decode());
-      if (m.totalBytes != null && got !== m.totalBytes) {
-        throw new Error('size mismatch: got ' + got + ' bytes, expected ' + m.totalBytes);
-      }
-      document.close();
-    } catch (e) {
-      try { document.close(); } catch (e2) {}
-      fail(e);
-    }
-  })();
-  </script>
+  <div id="mc-canvas"><canvas id="canvas" width="1280" height="720" tabindex="0" aria-label="Game display"></canvas></div>
+
+  <div id="boot">
+    <span id="boot-text">Loading</span>
+    <div id="boot-line"><i id="boot-bar"></i></div>
+  </div>
+
+  <div id="err" hidden></div>
+
+  <button id="tab" type="button" aria-label="Menu" aria-controls="drawer" aria-expanded="false">&#9776;</button>
+  <aside id="drawer" aria-label="Game menu">
+    <div id="status">Loading</div>
+    <div id="perf">-- fps &middot; frame --</div>
+    <button id="btn-log" type="button">Log</button>
+    <button id="btn-keys" type="button">Keybinds</button>
+    <button id="btn-export" type="button">Export save</button>
+    <button id="btn-reset" type="button">Reset save</button>
+    <button id="btn-mute" type="button">Mute</button>
+    <button id="btn-fullscreen" type="button">Fullscreen</button>
+    <pre id="log" hidden></pre>
+  </aside>
+
+  <div id="keys" hidden role="dialog" aria-modal="true" aria-labelledby="keys-title">
+    <div id="keys-box">
+      <div id="keys-head">
+        <span id="keys-title">Keybinds</span>
+        <span id="keys-actions">
+          <button id="keys-reset" type="button">Reset defaults</button>
+          <button id="keys-close" type="button">Done</button>
+        </span>
+      </div>
+      <div id="keys-hint">Click a key, then press the new key. Esc closes this panel; click the key again to cancel.</div>
+      <div id="keys-list"></div>
+      <div id="keys-note">WASD move, Space jump / fly up / confirm, Left Shift sneak / descend, Left Ctrl sprint (hold W, then press Ctrl) or double-tap W, double-tap Space = Creative flight, a click on the game only taps it, so menus stay clickable with the cursor; press W/A/S/D in the game view (or Esc in the pause menu = Back to Game) to lock the mouse on it; Esc opens the pause menu and frees the pointer, and Esc in the pause menu closes it (Back to Game) and locks the pointer again, then move = look, left button = attack / mine (ZR), right button = use / place (ZL), wheel = hotbar (down = next, up = previous), Q = drop (B), E = inventory (X), C = crafting (Y), Esc = pause menu (releases the pointer), Tab = player list, F5 = camera perspective, F1 = swallowed, F2 = screenshot (PNG download), F11 = fullscreen. Digit 1-9 picks a hotbar slot. T, /, L and P have no Switch Edition action. A connected gamepad also works.</div>
+    </div>
+  </div>
+
+  <script src="shell/sw_register.js"></script>
+  <script src="shell/ui.js"></script>
 </body>
 </html>
