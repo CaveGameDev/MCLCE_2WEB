@@ -19,7 +19,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#ifdef __EMSCRIPTEN__
+#if defined(MC_PC_TARGET)
+#include "pc_emu.h"
+#elif defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #endif
 
@@ -32,11 +34,20 @@
 #include "wiiu_platform.h"
 
 // ---- Guest memory globals (weak: a platform TU may provide strong copies) ----
-__attribute__((weak)) uint8_t *g_guest_base       = NULL;
-__attribute__((weak)) uint8_t *g_guest_arena      = NULL;
-__attribute__((weak)) size_t   g_guest_arena_size = 0;
-__attribute__((weak)) uint64_t g_heap_max         = HEAP_MAX;
-__attribute__((weak)) uint32_t g_simd_arena_size  = (uint32_t)GUEST_SIZE;
+// PC: MinGW PE-COFF weak *data* definitions alias to an unrelated default
+// symbol (COFF weak externals), which corrupted g_heap_max at runtime.
+#if defined(MC_PC_TARGET)
+#define MC_GLOBAL_DEF
+#define MC_WEAK_FN_DEF
+#else
+#define MC_GLOBAL_DEF __attribute__((weak))
+#define MC_WEAK_FN_DEF __attribute__((weak))
+#endif
+MC_GLOBAL_DEF uint8_t *g_guest_base       = NULL;
+MC_GLOBAL_DEF uint8_t *g_guest_arena      = NULL;
+MC_GLOBAL_DEF size_t   g_guest_arena_size = 0;
+MC_GLOBAL_DEF uint64_t g_heap_max         = HEAP_MAX;
+MC_GLOBAL_DEF uint32_t g_simd_arena_size  = (uint32_t)GUEST_SIZE;
 
 static void mc_oob_log(uint32_t kind, uint32_t ea, uint64_t pc, uint64_t lr) {
     static uint32_t n = 0;
@@ -47,20 +58,20 @@ static void mc_oob_log(uint32_t kind, uint32_t ea, uint64_t pc, uint64_t lr) {
             (unsigned)ea, (unsigned long long)pc, (unsigned long long)lr);
     }
 }
-__attribute__((weak)) void (*g_simd_oob_log)(uint32_t kind, uint32_t ea,
-                                             uint64_t pc, uint64_t lr) = mc_oob_log;
+MC_GLOBAL_DEF void (*g_simd_oob_log)(uint32_t kind, uint32_t ea,
+                                    uint64_t pc, uint64_t lr) = mc_oob_log;
 
 // ---- Content roots (strong-defined in ACNH host_main.c; weak here) ----
-__attribute__((weak)) const char *g_exefs_dir       = "/exefs";
-__attribute__((weak)) const char *g_romfs_dir       = "/romfs";
-__attribute__((weak)) const char *g_save_dir        = "/save";
-__attribute__((weak)) const char *g_shader_pak_path = "/shaders.pak";
+MC_GLOBAL_DEF const char *g_exefs_dir       = "/exefs";
+MC_GLOBAL_DEF const char *g_romfs_dir       = "/romfs";
+MC_GLOBAL_DEF const char *g_save_dir        = "/save";
+MC_GLOBAL_DEF const char *g_shader_pak_path = "/shaders.pak";
 
 // ACNH-only entry points referenced by emitted lifted preambles / runtime hooks.
 // They are optional for this title; weak fallbacks keep the link self-contained.
-__attribute__((weak)) void rt_sead_cs_lock(Cpu *c)   { (void)c; }
-__attribute__((weak)) void rt_sead_cs_unlock(Cpu *c) { (void)c; }
-__attribute__((weak)) void vi_notify_vsync(void) { }
+MC_WEAK_FN_DEF void rt_sead_cs_lock(Cpu *c)   { (void)c; }
+MC_WEAK_FN_DEF void rt_sead_cs_unlock(Cpu *c) { (void)c; }
+MC_WEAK_FN_DEF void vi_notify_vsync(void) { }
 
 // Optional registration / platform hooks (ACNH showcase provides these).
 extern void hle_register_all(void) __attribute__((weak));

@@ -8,6 +8,7 @@
 
 #include "guest_mem.h"
 #include "kernel.h"
+#define MC_SIMD_OPS_IMPL 1
 #include "simd.h"
 
 // ============================================================================
@@ -2299,7 +2300,7 @@ static inline int simd_ea_ok(uint32_t ea, uint32_t sz) {
     return (uint32_t)(ea - (uint32_t)GUEST_LO) <= (lim - sz);
 }
 
-static void __attribute__((noinline, cold)) simd_oob_report(const Cpu *c, uint32_t kind, uint32_t ea) {
+void __attribute__((noinline, cold)) simd_oob_report(const Cpu *c, uint32_t kind, uint32_t ea) {
     if (g_simd_oob_log) g_simd_oob_log(kind, ea, c ? c->pc : 0ull, c ? c->x[30] : 0ull);
 }
 

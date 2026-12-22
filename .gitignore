@@ -16,3 +16,19 @@
 __pycache__/
 *.pyc
 *.o
+
+# PC client build output / local files
+/pc/assets/
+/pc/obj/
+/pc/gen/
+/pc/save/
+/pc/mc.exe
+/pc/*.dll
+/pc/mc.log
+
+# Downloaded source tarballs
+/tools/external/*.tar.gz
+
+# Worker local state
+/server/node_modules/
+/server/.wrangler/

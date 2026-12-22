@@ -111,7 +111,14 @@ HleService *hle_service_lookup(const char *name) {
 }
 
 // ============================================================================
-// 2. nifm:u / nifm:a / nifm:s (offline — cleanly takes game's offline paths)
+// 2. nifm:u / nifm:a / nifm:s
+//
+// Default: the console is ONLINE.  The game only asks nifm whether a network
+// connection exists; the actual online traffic goes through the project's own
+// relay (server/worker.js + the page bridge).  Reporting "connected" here is
+// what removes the "Network Error / Connect to Nintendo Network" dialog.
+// Set MC_NET_OFFLINE=1 to get the old offline console behaviour (all status
+// queries answer 2110-1100 = no connection).
 // ============================================================================
 #define RESULT_NIFM_NOT_CONNECTED MAKE_RESULT(110, 300)
 
@@ -119,19 +126,46 @@ typedef struct { bool submitted; } NifmReqState;
 
 static uint32_t g_nifm_req_ev[2];
 
+static int nifm_online(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = getenv("MC_NET_OFFLINE");
+        cached = (e && e[0] && e[0] != '0') ? 0 : 1;
+    }
+    return cached;
+}
+
 static void nifm_request_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
     NifmReqState *st = (NifmReqState *)s->state;
     switch (req->cmd) {
-    case 0: ipc_out_u32(resp, 0, 1u); break; // Not submitted / invalid
-    case 1: resp->result = (st && st->submitted) ? RESULT_NIFM_NOT_CONNECTED : RES_OK; break;
-    case 2:
+    case 0: // GetRequestState: 1 Free, 2 OnHold, 3 Accepted/Available
+        ipc_out_u32(resp, 0, (st && st->submitted && nifm_online()) ? 3u : 1u);
+        break;
+    case 1: // GetResult
+        resp->result = (st && st->submitted && !nifm_online()) ? RESULT_NIFM_NOT_CONNECTED : RES_OK;
+        break;
+    case 2: // GetSystemEventReadableHandles (two events)
         if (!g_nifm_req_ev[0]) g_nifm_req_ev[0] = hle_event_create(true);
         if (!g_nifm_req_ev[1]) g_nifm_req_ev[1] = hle_event_create(true);
         resp->copy_handles[resp->ncopy++] = g_nifm_req_ev[0];
         resp->copy_handles[resp->ncopy++] = g_nifm_req_ev[1];
         break;
-    case 4: if (st) st->submitted = true; break;
-    default: break;
+    case 4: // Submit
+        if (st) st->submitted = true;
+        if (nifm_online() && g_nifm_req_ev[0]) hle_event_signal(g_nifm_req_ev[0]);
+        break;
+    case 3: case 5: case 6: case 8: case 9: case 10: case 11: case 12:
+    case 13: case 14: case 15: case 16: case 17: case 18: case 23:
+        break; // setters / Cancel / GetRequirement / SetKeptInSleep: accept
+    case 21: // GetAppletInfo (only used when the request failed)
+        ipc_out_u32(resp, 0, 0x0eu);
+        ipc_out_u32(resp, 4, 0u);
+        ipc_out_u32(resp, 8, 0u);
+        if (!nifm_online()) resp->result = RESULT_NIFM_NOT_CONNECTED;
+        break;
+    default:
+        LOG("[nifm] IRequest unknown cmd %u\n", req->cmd);
+        break;
     }
 }
 
@@ -140,27 +174,121 @@ static void nifm_req_close(HleService *s) {
     s->state = NULL;
 }
 
+// IScanRequest (from IGeneralService cmd 2).  Online: nothing to scan, but the
+// request completes cleanly.
+static uint32_t g_nifm_scan_ev;
+
+static void nifm_scan_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
+    (void)s;
+    switch (req->cmd) {
+    case 0: // Submit: signal the completion event
+        if (g_nifm_scan_ev) hle_event_signal(g_nifm_scan_ev);
+        break;
+    case 1: // IsProcessing -> false
+        ipc_out_u8(resp, 0, 0u);
+        break;
+    case 2: // GetResult
+        resp->result = nifm_online() ? RES_OK : RESULT_NIFM_NOT_CONNECTED;
+        break;
+    case 3: // GetSystemEventReadableHandle
+        if (!g_nifm_scan_ev) g_nifm_scan_ev = hle_event_create(true);
+        resp->copy_handles[resp->ncopy++] = g_nifm_scan_ev;
+        break;
+    default:
+        break;
+    }
+}
+
+// Fill IpSetting (0xD) + DnsSetting (0x9) for GetCurrentIpConfigInfo and the
+// IpSetting part of SfNetworkProfileData.  Link-local 169.254.1.1 like bsd:u.
+static void nifm_write_ip_config(uint8_t *p) {
+    memset(p, 0, 0x16u);
+    p[0] = 0;                 // IsAuto
+    p[1] = 169; p[2] = 254; p[3] = 1; p[4] = 1;          // IpAddress
+    p[5] = 255; p[6] = 255; p[7] = 0;   p[8] = 0;        // SubnetMask
+    p[9] = 169; p[10] = 254; p[11] = 1; p[12] = 1;       // DefaultGateway
+    p[0x0D] = 0;              // DnsSetting IsAuto
+    p[0x0E] = 8; p[0x0F] = 8; p[0x10] = 8; p[0x11] = 8;  // PreferredDns
+    p[0x12] = 1; p[0x13] = 1; p[0x14] = 1; p[0x15] = 1;  // AlternateDns
+}
+
 static void nifm_general_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
     (void)s;
+    const int online = nifm_online();
     switch (req->cmd) {
     case 1: { // GetClientId
         HleIpcBuf *b = ipc_out_buf(req, 0);
         if (b && b->addr && b->size >= 4) g_st32(b->addr, 1u);
         break;
     }
+    case 2: // CreateScanRequest
+        hle_ipc_return_object(resp, hle_service_new("nifm:IScanRequest", nifm_scan_handler, NULL));
+        break;
     case 4: { // CreateRequest
         HleService *r = hle_service_new("nifm:IRequest", nifm_request_handler, calloc(1, sizeof(NifmReqState)));
         r->on_close = nifm_req_close;
         hle_ipc_return_object(resp, r);
         break;
     }
-    case 5: case 12: case 15: case 18:
-        resp->result = RESULT_NIFM_NOT_CONNECTED;
+    case 5: { // GetCurrentNetworkProfile (out buffer 0x17C SfNetworkProfileData)
+        if (!online) { resp->result = RESULT_NIFM_NOT_CONNECTED; break; }
+        HleIpcBuf *b = ipc_out_buf(req, 0);
+        if (b && b->addr && b->size) {
+            uint64_t n = b->size < 0x17Cu ? b->size : 0x17Cu;
+            g_zero(b->addr, (size_t)n);
+            if (n >= 0x17Cu) {
+                uint8_t *p = (uint8_t *)g_ptr(b->addr);
+                nifm_write_ip_config(p);              // IpSetting at +0x0
+                static const uint8_t id[16] = {0x52,0x45,0x43,0x4F,0x4D,0x43,0x00,0x01,0,0,0,0,0,0,0,0};
+                memcpy(p + 0xC2, id, 16);             // Id
+                memcpy(p + 0xD2, "ProjectNet", 10);   // Name
+                p[0x116] = 0x08;                      // Ssid.length "Project\0"
+                memcpy(p + 0x117, "Project", 7);
+            }
+        }
         break;
-    case 21: case 22: case 23: case 24:
+    }
+    case 12: { // GetCurrentIpAddress -> IpV4Address (4 bytes, network order)
+        if (!online) { resp->result = RESULT_NIFM_NOT_CONNECTED; break; }
+        ipc_out_u8(resp, 0, 169u); ipc_out_u8(resp, 1, 254u);
+        ipc_out_u8(resp, 2, 1u);   ipc_out_u8(resp, 3, 1u);
+        break;
+    }
+    case 15: { // GetCurrentIpConfigInfo -> IpAddressSetting + DnsSetting (raw 0x16 bytes)
+        if (!online) { resp->result = RESULT_NIFM_NOT_CONNECTED; break; }
+        uint8_t cfg[0x16];
+        nifm_write_ip_config(cfg);
+        for (uint32_t i = 0; i < 0x16u; i++) ipc_out_u8(resp, i, cfg[i]);
+        break;
+    }
+    case 16: // SetWirelessCommunicationEnabled
+        break;
+    case 17: // IsWirelessCommunicationEnabled
+        ipc_out_u8(resp, 0, 1u);
+        break;
+    case 18: { // GetInternetConnectionStatus -> { u8 type, u8 bars, u8 state }
+        if (!online) { ipc_out_u8(resp, 0, 1u); ipc_out_u8(resp, 1, 0u); ipc_out_u8(resp, 2, 0u); break; }
+        ipc_out_u8(resp, 0, 1u);  // WiFi
+        ipc_out_u8(resp, 1, 3u);  // full signal bars
+        ipc_out_u8(resp, 2, 4u);  // Connected
+        break;
+    }
+    case 19: // SetEthernetCommunicationEnabled
+        break;
+    case 20: // IsEthernetCommunicationEnabled
+        ipc_out_u8(resp, 0, 0u);
+        break;
+    case 21: // IsAnyInternetRequestAccepted -> bool
+        ipc_out_u8(resp, 0, online ? 1u : 0u);
+        break;
+    case 22: // IsAnyForegroundRequestAccepted -> bool
+        ipc_out_u8(resp, 0, online ? 1u : 0u);
+        break;
+    case 23: case 24: // PutToSleep / WakeUp
         ipc_out_u8(resp, 0, 0u);
         break;
     default:
+        LOG("[nifm] IGeneralService unknown cmd %u\n", req->cmd);
         ipc_resp_size(resp, 0x10);
         break;
     }
@@ -295,7 +423,157 @@ static void pctl_root_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
     }
 }
 
+// ============================================================================
+// 6. nsd:u (FQDN / mDNS resolve) and sfdnsres (DNS resolver)
+//
+// The game opens both services as soon as nifm reports "online".  With the
+// old fallback stub (OK + zeroed reply) the guest got a "successful" DNS
+// answer with an empty/garbage addrinfo list, and world load and exit spun
+// forever.  These handlers answer with well-formed data: the requested names
+// are logged; nsd Resolve/ResolveEx echoes the FQDN (what the SDK expects for
+// non-.local names); DNS lookups fail cleanly with HOST_NOT_FOUND until a
+// name is mapped to the project's own server.
+// ============================================================================
+#define DNS_ERRNO_ENETUNREACH 101
+#define DNS_H_ERRNO_HOST_NOT_FOUND 1
+#define DNS_EAI_NONAME (-2)
+
+static void ipc_buf_read_cstr(HleIpcReq *req, int idx, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    HleIpcBuf *b = ipc_in_buf(req, idx);
+    if (!b || !b->addr || !b->size) return;
+    const char *s = (const char *)g_cptr(b->addr);
+    size_t n = 0;
+    while (n + 1 < cap && n < b->size && s[n]) { out[n] = s[n]; n++; }
+    out[n] = '\0';
+}
+
+static void ipc_buf_write_zero_name(HleIpcReq *req, int idx, const char *name)
+{
+    HleIpcBuf *b = ipc_out_buf(req, idx);
+    if (!b || !b->addr || !b->size) return;
+    size_t cap = (size_t)(b->size > 0x1000u ? 0x1000u : b->size);
+    uint8_t *p = (uint8_t *)g_ptr(b->addr);
+    memset(p, 0, cap);
+    if (name && cap > 0) {
+        size_t n = strlen(name);
+        if (n >= cap) n = cap - 1;
+        memcpy(p, name, n);
+    }
+}
+
+static uint32_t g_nsd_calls;
+
+static void nsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
+{
+    (void)s;
+    switch (req->cmd) {
+    case 10: { // GetSettingName -> SettingName (0x100)
+        ipc_buf_write_zero_name(req, 0, "lp1");
+        break;
+    }
+    case 11: { // GetEnvironmentIdentifier -> "lp1"
+        ipc_buf_write_zero_name(req, 0, "lp1");
+        break;
+    }
+    case 12: { // GetDeviceId (stubbed: zero)
+        for (uint32_t i = 0; i < 16u; i++) ipc_out_u8(resp, i, 0u);
+        break;
+    }
+    case 15: // SetChangeEnvironmentIdentifierDisabled
+        break;
+    case 20:   // Resolve: echo the FQDN
+    case 21: { // ResolveEx: echo the FQDN + out u32 InnerResult
+        char fqdn[0x100];
+        ipc_buf_read_cstr(req, 0, fqdn, sizeof fqdn);
+        if (g_nsd_calls < 64u) {
+            g_nsd_calls++;
+            LOG("[nsd] cmd %u resolve '%s'\n", req->cmd, fqdn);
+        }
+        ipc_buf_write_zero_name(req, 0, fqdn);
+        if (req->cmd == 21) ipc_out_u32(resp, 0, RES_OK);
+        break;
+    }
+    case 100: // GetApplicationServerEnvironmentType
+        ipc_out_u32(resp, 0, 0u);
+        break;
+    case 101: case 102:
+        break;
+    default:
+        LOG("[nsd] unknown cmd %u\n", req->cmd);
+        break;
+    }
+}
+
+static uint32_t g_dns_calls;
+
+static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
+{
+    (void)s;
+    switch (req->cmd) {
+    case 2: { // GetHostByNameRequest
+        char name[0x200];
+        ipc_buf_read_cstr(req, 0, name, sizeof name);
+        if (g_dns_calls < 64u) {
+            g_dns_calls++;
+            LOG("[dns] GetHostByName '%s' -> not found\n", name);
+        }
+        HleIpcBuf *o = ipc_out_buf(req, 0);
+        if (o && o->addr && o->size) memset(g_ptr(o->addr), 0, 8u);
+        ipc_out_u32(resp, 0, DNS_H_ERRNO_HOST_NOT_FOUND);
+        ipc_out_u32(resp, 4, DNS_ERRNO_ENETUNREACH);
+        ipc_out_u32(resp, 8, 0u);
+        break;
+    }
+    case 4: case 5: { // GetHostStringError / GetGaiStringError
+        char msg[32];
+        snprintf(msg, sizeof msg, "error %u", ipc_in_u32(req, 0));
+        ipc_buf_write_zero_name(req, 0, msg);
+        break;
+    }
+    case 6: { // GetAddrInfoRequest
+        char node[0x200], service[0x40];
+        ipc_buf_read_cstr(req, 0, node, sizeof node);
+        ipc_buf_read_cstr(req, 1, service, sizeof service);
+        uint32_t use_nsd = ipc_in_u32(req, 0);
+        if (g_dns_calls < 64u) {
+            g_dns_calls++;
+            LOG("[dns] GetAddrInfo node='%s' service='%s' nsd=%u -> not found\n",
+                node, service, use_nsd);
+        }
+        HleIpcBuf *o = ipc_out_buf(req, 0);
+        if (o && o->addr && o->size) memset(g_ptr(o->addr), 0, 4u);
+        ipc_out_u32(resp, 0, DNS_ERRNO_ENETUNREACH);
+        ipc_out_i32(resp, 4, DNS_EAI_NONAME);
+        ipc_out_u32(resp, 8, 0u);
+        break;
+    }
+    case 7: { // GetNameInfoRequest
+        HleIpcBuf *oh = ipc_out_buf(req, 1);
+        HleIpcBuf *os = ipc_out_buf(req, 2);
+        if (oh && oh->addr && oh->size) memset(g_ptr(oh->addr), 0, 1u);
+        if (os && os->addr && os->size) memset(g_ptr(os->addr), 0, 1u);
+        ipc_out_u32(resp, 0, DNS_ERRNO_ENETUNREACH);
+        ipc_out_i32(resp, 4, DNS_EAI_NONAME);
+        break;
+    }
+    case 8: // GetCancelHandleRequest
+        ipc_out_u32(resp, 0, 0u);
+        break;
+    case 9: // CancelRequest
+        break;
+    default:
+        LOG("[dns] sfdnsres unknown cmd %u\n", req->cmd);
+        break;
+    }
+}
+
 void svc_net_stubs_register(void) {
+    hle_register_ipc_service("nsd:u",        nsd_handler);
+    hle_register_ipc_service("nsd:a",        nsd_handler);
+    hle_register_ipc_service("sfdnsres",     sfdnsres_handler);
     hle_register_ipc_service("nifm:u",   nifm_root_handler);
     hle_register_ipc_service("nifm:a",   nifm_root_handler);
     hle_register_ipc_service("nifm:s",   nifm_root_handler);

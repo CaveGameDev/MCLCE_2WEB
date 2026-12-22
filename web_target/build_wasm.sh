@@ -22,7 +22,7 @@ set -euo pipefail
 #   bash web_target/build_wasm.sh --check-only     # validate inputs/flags, do not link
 #
 # Environment:
-#   OUT_DIR, OPT_LEVEL (-O1 default), INITIAL_MEMORY (512 MiB),
+#   OUT_DIR, OPT_LEVEL (-O2 default), INITIAL_MEMORY (512 MiB),
 #   MAXIMUM_MEMORY (4 GiB), STACK_SIZE (1 MiB), USE_PTHREADS (1),
 #   PTHREAD_POOL_SIZE (16), PRELOAD_ROMFS (0), PRELOAD_EXEFS (1), OFFSCREEN_FRAMEBUFFER (1), OFFSCREEN_CANVAS (0),
 #   LIFTED_JOBS (parallel lifted-C compile jobs, default 8)
@@ -34,7 +34,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RECOMP_ROOT="${RECOMP_ROOT:-${PROJECT_ROOT}/switch-wiiu-recomp-main}"
 OUT_DIR="${OUT_DIR:-${PROJECT_ROOT}/build/web_browser}"
-OPT_LEVEL="${OPT_LEVEL:--O1}"
+OPT_LEVEL="${OPT_LEVEL:--O2}"
 INITIAL_MEMORY="${INITIAL_MEMORY:-536870912}"   # 512 MiB
 MAXIMUM_MEMORY="${MAXIMUM_MEMORY:-4294967296}"  # 4 GiB (wasm32 limit)
 STACK_SIZE="${STACK_SIZE:-1048576}"             # 1 MiB

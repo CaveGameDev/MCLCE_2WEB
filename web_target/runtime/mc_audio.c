@@ -448,6 +448,22 @@ EM_JS(void, mcjs_audio_state, (int open_flag, int started_flag), {
     } catch (e) {}
 });
 
+#elif defined(MC_PC_TARGET)
+
+/* Native PC: waveOut consumer (pc_audio.c) reads the PCM ring directly. */
+extern int  pc_audio_push_direct(int ptr, int frames, int sample_rate);
+extern void pc_audio_init(int sample_rate, int channels);
+extern void pc_audio_state(int open_flag, int started_flag);
+static int  mcjs_audio_push_direct(int ptr, int frames, int sample_rate) {
+    return pc_audio_push_direct(ptr, frames, sample_rate);
+}
+static void mcjs_audio_init(int sample_rate, int channels) {
+    pc_audio_init(sample_rate, channels);
+}
+static void mcjs_audio_state(int open_flag, int started_flag) {
+    pc_audio_state(open_flag, started_flag);
+}
+
 #else /* !__EMSCRIPTEN__ */
 
 static int  mcjs_audio_push_direct(int ptr, int frames, int sample_rate) {
@@ -506,6 +522,14 @@ EMSCRIPTEN_KEEPALIVE
 int mc_audio_bridge_ring_ptr(void) {
     return (int)(uintptr_t)&g_ring[0];
 }
+
+#if defined(MC_PC_TARGET)
+/* Native PC: full-pointer variant of mc_audio_bridge_head_ptr(). */
+void *mc_audio_bridge_head_ptr64(void) {
+    uint32_t r = __atomic_load_n(&g_ring_r, __ATOMIC_ACQUIRE);
+    return (void *)&g_ring[(r & MC_AUDIO_RING_MASK) * 2u];
+}
+#endif
 #if defined(__EMSCRIPTEN__)
 EMSCRIPTEN_KEEPALIVE
 #endif

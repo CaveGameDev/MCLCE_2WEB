@@ -15,13 +15,17 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef __EMSCRIPTEN__
+#if defined(MC_PC_TARGET)
+#include <windows.h>
+#include "pc_gl_map.h"
+#include "pc_emu.h"
+#elif defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
 #include <emscripten/html5.h>
 #include <emscripten/threading.h>
 #include <GLES3/gl3.h>
 #else
-#error "webgl2_backend.c requires Emscripten (__EMSCRIPTEN__). Use host_null_backend.c for native headless builds."
+#error "webgl2_backend.c requires Emscripten (__EMSCRIPTEN__) or MC_PC_TARGET. Use host_null_backend.c for other native headless builds."
 #endif
 
 #include "acnh_bot.h"
@@ -461,7 +465,7 @@ static uint32_t g_b_rt_changes, g_big_logs;
 static uint64_t s_tu_binds, s_tu_refs;   // texture-unit ops issued / texture refs seen (perf)
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE void wgl2_dbg_capture(int on) {
-    g_cap = on ? 1 : 0;
+    g_cap = (on == 1) ? 1 : 0;
     g_cap_frames = 0; g_cap_draws = 0; g_cap_rts = 0; g_cap_clears = 0; g_cap_presents = 0; g_cap_rt_list_n = 0;
     g_cap_passlines = 0; g_cap_detlines = 0; g_cap_biglines = 0; g_cap_ublogs = 0; g_cap_errdraws = 0;
     g_pass_draws = 0; g_pass_verts = 0; g_pass_nprog = 0;
@@ -2271,6 +2275,29 @@ static uint32_t wgl2_cbuf_index(uint64_t addr, uint64_t size, uint32_t target) {
     return (uint32_t)k & WGL2_CBUF_MASK;
 }
 
+// Buffers evicted from s_cbuf. Deleted at present, not immediately, because
+// the current draw may still reference them.
+static GLuint *s_retired;
+static size_t s_retired_n, s_retired_cap;
+
+static void wgl2_retire_buf(GLuint buf) {
+    if (!buf) return;
+    if (s_retired_n == s_retired_cap) {
+        size_t cap = s_retired_cap ? s_retired_cap * 2u : 256u;
+        GLuint *p = (GLuint *)realloc(s_retired, cap * sizeof *p);
+        if (!p) { glDeleteBuffers(1, &buf); return; }
+        s_retired = p; s_retired_cap = cap;
+    }
+    s_retired[s_retired_n++] = buf;
+}
+
+static void wgl2_flush_retired(void) {
+    if (!s_retired_n) return;
+    glDeleteBuffers((GLsizei)s_retired_n, s_retired);
+    s_retired_n = 0;
+    s_asig_epoch++;
+}
+
 static GLuint wgl2_stream_buf(uint32_t target, uint64_t addr, uint64_t size) {
     if (!wgl2_guest_ok(addr, size) || size == 0ull) return 0;
     Wgl2CBuf *e = &s_cbuf[wgl2_cbuf_index(addr, size, target)];
@@ -2308,6 +2335,7 @@ static GLuint wgl2_stream_buf(uint32_t target, uint64_t addr, uint64_t size) {
     glBufferData((GLenum)target, (GLsizeiptr)size, src, GL_STREAM_DRAW);
     g_b_buf_calls++;
     g_b_buf_bytes += size;
+    wgl2_retire_buf(e->buf);
     e->addr = addr; e->size = size; e->hash = h; e->hash_ok = 1;
     e->buf = nb; e->target = target; e->pad = 0u; e->used = 1;
     e->seen_gen = g_gl2.upload_gen;
@@ -2359,6 +2387,7 @@ static GLuint wgl2_stream_buf_pad(uint32_t target, uint64_t addr, uint64_t size,
     glBufferData((GLenum)target, (GLsizeiptr)pad_to, g_gl2.pad_scratch, GL_STREAM_DRAW);
     g_b_buf_calls++;
     g_b_buf_bytes += pad_to;
+    wgl2_retire_buf(e->buf);
     e->addr = addr; e->size = size; e->hash = h; e->hash_ok = 1;
     e->buf = nb; e->target = target; e->pad = pad_to; e->used = 1;
     e->seen_gen = g_gl2.upload_gen;
@@ -2511,6 +2540,105 @@ static void wgl2_bind_fbo(GLuint fbo) {
 // ============================================================================
 // Draw pipeline
 // ============================================================================
+// ---- UI skin-image clip correction -----------------------------------------
+// The UI renderer draws an invisible rect (alpha-0 tiled quad) right before
+// some skin images: slider bars (rect = slider row width) and the loading bar
+// fill (rect = progress width). Those images are emitted at the skin texture's
+// natural size (600x32 slider bar, 636x16 loading fill), so the slider bar
+// overhangs the dialog and the loading bar is always full width. The focused
+// control's yellow highlight image is emitted the same way (404 px skin image
+// drawn 604 px wide over a 405..463 px row), so it needs the same clip. Confine
+// any skin image wider than the rect drawn right before it (same origin and
+// height) to that rect.
+#define WGL2_UICLIP_VS 0x58d0d3782da30332ull
+#define WGL2_UICLIP_FS 0x3a6f55b909df44fcull
+static float wgl2_uiaf(float x) { return x < 0.0f ? -x : x; }
+typedef struct Wgl2UiRect { float tx, ty, w, h; int valid; } Wgl2UiRect;
+static Wgl2UiRect s_ui_hist[4];
+static int s_ui_hist_n = 0;
+static float s_ui_clip_sx = 0.0f;     // VCB3 x-scale factor for this draw (0 = none)
+static GLuint s_ui_clip_ubo = 0;
+
+static GLuint wgl2_ui_clip_buf(uint64_t addr, uint64_t size, uint32_t pad_to, float sxmul) {
+    if (size < 16ull || size > 4096ull || !wgl2_guest_ok(addr, size)) return 0;
+    uint32_t n = (uint32_t)size;
+    if (pad_to > n) n = pad_to;
+    if (n > 4096u) n = 4096u;
+    static uint8_t s_tmp[4096];
+    memset(s_tmp, 0, n);
+    memcpy(s_tmp, g_cptr(addr), (size_t)(size < (uint64_t)n ? size : (uint64_t)n));
+    float f = 0.0f;
+    memcpy(&f, s_tmp, 4u);
+    f *= sxmul;
+    memcpy(s_tmp, &f, 4u);
+    if (!s_ui_clip_ubo) glGenBuffers(1, &s_ui_clip_ubo);
+    if (!s_ui_clip_ubo) return 0;
+    wgl2_bind_buf(GL_UNIFORM_BUFFER, s_ui_clip_ubo);
+    glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)n, s_tmp, GL_STREAM_DRAW);
+    return s_ui_clip_ubo;
+}
+
+static void wgl2_ui_clip_begin(Wgl2Program *wp, const CmdHdr *h, bool indexed) {
+    s_ui_clip_sx = 0.0f;
+    if (!wp || wp->vs_hash != WGL2_UICLIP_VS || wp->fs_hash != WGL2_UICLIP_FS) return;
+    int s3 = -1;
+    for (int i = 0; i < wp->n_ubo_binds && i < 16; i++) {
+        const Wgl2UboBind *ub = &wp->ubo_binds[i];
+        if (ub->kind == 0 && ub->stage == 0 && strcmp(ub->name, "VCB3") == 0) s3 = ub->slot;
+    }
+    if (s3 < 0 || s3 >= 16) return;
+    NvnBufRange b3 = R.ubos[0][s3];
+    if (!b3.address || b3.size < 64ull || !wgl2_guest_ok(b3.address, 64ull)) return;
+    float v3[16]; memcpy(v3, g_cptr(b3.address), 64u);
+    uint32_t cnt = 0, first = 0, bidx = 0; uint64_t iaddr = 0; uint32_t esz = 0;
+    if (!indexed) { const CmdDrawArraysRec *da = (const CmdDrawArraysRec *)h; cnt = da->count; first = da->first; }
+    else { const CmdDrawElemRec *de = (const CmdDrawElemRec *)h; cnt = de->count; bidx = de->base_vtx; iaddr = de->idx_addr;
+           uint32_t in = (uint32_t)((de->flags >> 4) & 3u); esz = in == 2u ? 4u : in == 1u ? 2u : 1u; }
+    if (cnt < 3u || cnt > 16u || R.nstream < 1) return;
+    uint32_t stride = R.streams[0][0];
+    uint32_t a0 = R.nattrib > 0 ? R.attribs[0] : 0, o0 = (a0 >> 13) & 0xFFFFu, stm = (a0 >> 8) & 0x1Fu;
+    if ((a0 & 0xFFu) != 0x16u || stride < o0 + 8u || stride > 4096u || stm >= 16u) return;
+    uint64_t base = R.vbos[stm].address;
+    if (!base || !wgl2_guest_ok(base, (uint64_t)stride * (first + cnt))) return;
+    float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+    for (uint32_t k = 0; k < cnt; k++) {
+        uint32_t vi = first + k;
+        if (indexed) { const uint8_t *ip = (const uint8_t *)g_cptr(iaddr + (uint64_t)k * esz);
+            uint32_t tv = 0;
+            if (esz == 4u) { memcpy(&tv, ip, 4u); } else if (esz == 2u) { uint16_t t2; memcpy(&t2, ip, 2u); tv = t2; } else tv = ip[0];
+            vi = bidx + tv; }
+        const uint8_t *v = (const uint8_t *)g_cptr(base + (uint64_t)vi * stride);
+        float px, py; memcpy(&px, v + o0, 4u); memcpy(&py, v + o0 + 4u, 4u);
+        if (px < x0) x0 = px; if (px > x1) x1 = px; if (py < y0) y0 = py; if (py > y1) y1 = py;
+    }
+    Wgl2UiRect cur;
+    cur.tx = v3[12] + x0 * v3[0]; cur.ty = v3[13] + y0 * v3[5];
+    cur.w = (x1 - x0) * v3[0]; cur.h = (y1 - y0) * v3[5];
+    cur.valid = (cur.w > 1.0f && cur.h > 1.0f) ? 1 : 0;
+    if (cur.valid) {
+        uint32_t tw = 0;
+        uint64_t th = R.tex_handles[1][0];
+        if (th && R.tex_pool && R.tex_pool->entries) {
+            uint32_t tid = (uint32_t)(th & 0xFFFFFull);
+            if ((int)tid < R.tex_pool->count) { NvnTexEntry *te = &((NvnTexEntry *)R.tex_pool->entries)[tid];             if (te && te->tex) tw = te->tex->width; }
+        }
+        (void)tw;
+        {
+            for (int k = s_ui_hist_n - 1; k >= 0; k--) {
+                const Wgl2UiRect *pr = &s_ui_hist[k];
+                if (!pr->valid) continue;
+                if (wgl2_uiaf(pr->tx - cur.tx) < 0.25f && wgl2_uiaf(pr->ty - cur.ty) < 0.25f &&
+                    wgl2_uiaf(pr->h - cur.h) < 0.25f && pr->w > 4.0f && cur.w > pr->w + 1.0f) {
+                    s_ui_clip_sx = pr->w / cur.w;
+                    break;
+                }
+            }
+        }
+    }
+    if (s_ui_hist_n < 4) s_ui_hist[s_ui_hist_n++] = cur;
+    else { memmove(&s_ui_hist[0], &s_ui_hist[1], 3u * sizeof s_ui_hist[0]); s_ui_hist[3] = cur; }
+}
+
 static GLuint s_ubo_bind[32];
 static uint32_t s_ubo_bind_gen = 0u;
 static void wgl2_bind_resources(Wgl2Program *wp) {
@@ -2535,17 +2663,31 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
                     if (sz > 65536ull) sz = 65536ull;
                     if (br.address && sz) {
                         if (sz >= (uint64_t)ub->min_size) {
-                            buf = wgl2_upload_buf_slot(&g_gl2.ubo_bufs[st][sl], br.address, sz);
-                            bound_sz = sz;
+                            if (s_ui_clip_sx > 0.0f && st == 0 && strcmp(ub->name, "VCB3") == 0) {
+                                buf = wgl2_ui_clip_buf(br.address, sz, ub->min_size, s_ui_clip_sx);
+                                bound_sz = (uint64_t)(ub->min_size > sz ? ub->min_size : sz);
+                                if (!buf) bound_sz = 0;
+                            } else {
+                                buf = wgl2_upload_buf_slot(&g_gl2.ubo_bufs[st][sl], br.address, sz);
+                                bound_sz = sz;
+                            }
                             cap_choice = buf ? "upload" : "upload_fail";
                         } else if (g_gl2.pad_scratch && ub->min_size <= WGL2_ZERO_UBO_SIZE) {
                             cap_choice = "pad";
+                            if (s_ui_clip_sx > 0.0f && st == 0 && strcmp(ub->name, "VCB3") == 0) {
+                                buf = wgl2_ui_clip_buf(br.address, sz, ub->min_size, s_ui_clip_sx);
+                                bound_sz = (uint64_t)(ub->min_size > sz ? ub->min_size : sz);
+                                if (!buf) bound_sz = 0;
+                                cap_choice = "clip";
+                            } else
                             /* GL block (translator: 16 x uvec4 = 256 B) is larger than the
                                NVN uniform range the game actually binds. Upload the real
                                bytes zero-padded to the GL block size; using zero_ubo here
                                would drop all the game's constants. */
-                            buf = wgl2_stream_buf_pad(GL_UNIFORM_BUFFER, br.address, sz, ub->min_size);
-                            if (buf) bound_sz = (uint64_t)ub->min_size;
+                            {
+                                buf = wgl2_stream_buf_pad(GL_UNIFORM_BUFFER, br.address, sz, ub->min_size);
+                                if (buf) bound_sz = (uint64_t)ub->min_size;
+                            }
                         }
                     }
                     if (g_cap_dbg_bind && g_cap_ublogs < 400u) {
@@ -2981,10 +3123,10 @@ static void wgl2_apply_gl_state(void) {
     }
     if (R.nsc > 0) {
         int32_t sx = R.scissors[0][0], sy = R.scissors[0][1], sw = R.scissors[0][2], sh = R.scissors[0][3];
-        if (sw > 0 && sh > 0) {
-            k.sc_on = 1;
-            k.sc[0] = sx; k.sc[1] = yflip ? (rt_h - (sy + sh)) : sy; k.sc[2] = sw; k.sc[3] = sh;
-        }
+        if (sw < 0) sw = 0;
+        if (sh < 0) sh = 0;
+        k.sc_on = 1;
+        k.sc[0] = sx; k.sc[1] = yflip ? (rt_h - (sy + sh)) : sy; k.sc[2] = sw; k.sc[3] = sh;
     }
     // Depth range
     float dr0 = R.depth_range[0], dr1 = R.depth_range[1];
@@ -3356,7 +3498,9 @@ static void wgl2_execute_draw(const CmdHdr *h, bool indexed) {
         }
     }
     g_cap_dbg_bind = do_cap_draw || do_cap_big;
+    wgl2_ui_clip_begin(wp, h, indexed);
     { double bt0 = emscripten_get_now(); wgl2_bind_resources(wp); g_b_bind_ms += emscripten_get_now() - bt0; }
+    s_ui_clip_sx = 0.0f;
     g_cap_dbg_bind = 0;
     if (wp->alpha_loc >= 0) {
         uint32_t at = (uint32_t)R.color_state[2];
@@ -3970,11 +4114,16 @@ void backend_init(void) {
     attrs.antialias = 0;
     attrs.preserveDrawingBuffer = 0;
     attrs.enableExtensionsByDefault = 1;
-#if defined(__EMSCRIPTEN_PTHREADS__)
+#if defined(__EMSCRIPTEN_PTHREADS__) || defined(MC_PC_TARGET)
     /* Pthread browser build: guest main thread is a Web Worker. Create the
        WebGL2 context on the page main thread and proxy GL commands there
        (OFFSCREEN_FRAMEBUFFER renders to an offscreen FBO that backend_present
-       blits to the visible canvas with emscripten_webgl_commit_frame()). */
+       blits to the visible canvas with emscripten_webgl_commit_frame()).
+       NOTE: a direct OffscreenCanvas context in the AcnhMain worker is much
+       faster per GL call, but that worker never yields to its JS event loop,
+       so Chrome cannot commit the OffscreenCanvas; the GPU backs up after two
+       frames and glClientWaitSync fences stall for the full 1 s poll timeout.
+       Keep the proxied context. */
     attrs.proxyContextToMainThread = EMSCRIPTEN_WEBGL_CONTEXT_PROXY_ALWAYS;
 #endif
 
@@ -4619,7 +4768,7 @@ void backend_execute(uint64_t handle) {
     backend_execute_batch(&handle, 1);
 }
 
-void backend_execute_batch(const uint64_t *handles, int count) {
+static void wgl2_execute_batch_local(const uint64_t *handles, int count) {
     if (!handles || count <= 0) return;
     if (nvn_frame_graph_active()) {
         nvn_frame_graph_exec_batch(handles, count);
@@ -4749,8 +4898,83 @@ void backend_execute_batch(const uint64_t *handles, int count) {
     __atomic_store_n(&g_gl2.batch_done_seq, seq, __ATOMIC_RELEASE);
 }
 
-void backend_present(NvnTexture *tex, const int crop[4]) {
+static void wgl2_present_local(NvnTexture *tex, const int crop[4]);
+
+#if defined(__EMSCRIPTEN_PTHREADS__) || defined(MC_PC_TARGET)
+/* The page main runtime thread owns the proxied WebGL2 context. Running the
+   replay through emscripten_webgl_make_context_current() on that thread marks
+   it as the context-owning thread there, so every gl* call executes directly
+   (do_dispatch_to_thread sees target == pthread_self() and calls inline)
+   instead of being queued one round trip per GL call from the AcnhMain worker.
+   The worker blocks in a single proxy call per batch/present while the main
+   thread replays. */
+static void wgl2_execute_batch_on_main(int handles_i, int count) {
+    if (g_gl2.ctx > 0) emscripten_webgl_make_context_current(g_gl2.ctx);
+    wgl2_execute_batch_local((const uint64_t *)(uintptr_t)(uint32_t)handles_i, count);
+}
+static volatile int g_raf_done = 0;
+static void wgl2_present_on_main(int tex_i, int crop_i) {
+    (void)crop_i;
+    if (g_gl2.ctx > 0) emscripten_webgl_make_context_current(g_gl2.ctx);
+    wgl2_present_local((NvnTexture *)(uintptr_t)(uint32_t)tex_i, NULL);
+#if defined(MC_PC_TARGET)
+    /* Native PC: present is synchronous (eglSwapBuffers), so the frame is done
+       as soon as wgl2_present_local returns. */
+    g_raf_done = 1;
+#else
+    EM_ASM({
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(function() {
+                Atomics.store(HEAP32, $0 >> 2, 1);
+                Atomics.notify(HEAP32, $0 >> 2, 1);
+            });
+        } else {
+            Atomics.store(HEAP32, $0 >> 2, 1);
+            Atomics.notify(HEAP32, $0 >> 2, 1);
+        }
+    }, (int)(uintptr_t)&g_raf_done);
+#endif
+}
+#endif
+
+#if defined(MC_PC_TARGET)
+// Native PC: pointers are 64-bit, so they cannot travel through the wasm-style
+// (int, int) callback signature. Pass them via a stack context instead.
+typedef struct PcPtrArgs { const void *a; const void *b; } PcPtrArgs;
+static void pc_batch_on_main(void *p) {
+    PcPtrArgs *pa = (PcPtrArgs *)p;
+    if (g_gl2.ctx > 0) emscripten_webgl_make_context_current(g_gl2.ctx);
+    wgl2_execute_batch_local((const uint64_t *)pa->a, (int)(uintptr_t)pa->b);
+}
+static void pc_present_on_main(void *p) {
+    PcPtrArgs *pa = (PcPtrArgs *)p;
+    if (g_gl2.ctx > 0) emscripten_webgl_make_context_current(g_gl2.ctx);
+    wgl2_present_local((NvnTexture *)pa->a, (const int *)pa->b);
+    g_raf_done = 1;
+}
+#endif
+
+void backend_execute_batch(const uint64_t *handles, int count) {
+    if (!handles || count <= 0) return;
+#if defined(__EMSCRIPTEN_PTHREADS__) || defined(MC_PC_TARGET)
+    if (!emscripten_is_main_runtime_thread()) {
+#if defined(MC_PC_TARGET)
+        PcPtrArgs pa = { handles, (const void *)(uintptr_t)count };
+        pc_gl_submit_sync(pc_batch_on_main, &pa);
+        return;
+#else
+        emscripten_sync_run_in_main_runtime_thread(EM_FUNC_SIG_VII, wgl2_execute_batch_on_main,
+                                                   (int)(uintptr_t)handles, count);
+        return;
+#endif
+    }
+#endif
+    wgl2_execute_batch_local(handles, count);
+}
+
+static void wgl2_present_local(NvnTexture *tex, const int crop[4]) {
     (void)crop;
+    if (g_gl2.initialized) wgl2_flush_retired();
     wgl2_gls_reset();
     g_gl2.last_present_tex = tex;
     if (nvn_frame_graph_active()) {
@@ -4846,7 +5070,7 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         g_gl2.cur_fbo = 0;
         g_gl2.cur_fbo_valid = false;
         R.rt_dirty = true;
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) || defined(MC_PC_TARGET)
         /* OFFSCREEN_FRAMEBUFFER proxied mode: blit the offscreen back buffer to
            the visible page canvas (no-op/unsupported in other modes). */
         {
@@ -4856,7 +5080,21 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
         }
 #endif
     }
+}
 
+/* Pacing and frame telemetry: always runs on the calling (guest) thread so the
+   page main thread is never blocked in nanosleep/spin. */
+static void wgl2_present_finish(NvnTexture *tex) {
+    (void)tex;
+    if (!emscripten_is_main_runtime_thread()) {
+        /* Let the browser run one animation frame (composite the presented
+           canvas) before the worker submits the next batch to the main thread. */
+        const double w0 = emscripten_get_now();
+        while (!g_raf_done && emscripten_get_now() - w0 < 40.0) {
+            emscripten_futex_wait((void *)&g_raf_done, 0, 2.0);
+        }
+        g_raf_done = 0;
+    }
     /* Wall-clock frame limiter: the NVN acquire/present path never blocks, so a
        fast machine presents far above 60 Hz and anything paced by present rate
        runs fast.  Wait on the calling (guest) thread until the next 60 Hz slot;
@@ -4928,11 +5166,35 @@ void backend_present(NvnTexture *tex, const int crop[4]) {
     if (g_gl2.initialized) {
         wgl2_js_event(2, (double)f, (double)g_nvn_last_frame_draws);
     }
+#if !defined(MC_PC_TARGET)
     EM_ASM({
         if (typeof window !== 'undefined' && typeof window.onRecompFrame === 'function') {
             window.onRecompFrame($0, $1, $2);
         }
     }, f, g_nvn_last_frame_draws, elapsed_ms);
+#else
+    (void)f; (void)elapsed_ms;
+#endif
+}
+
+void backend_present(NvnTexture *tex, const int crop[4]) {
+#if defined(__EMSCRIPTEN_PTHREADS__) || defined(MC_PC_TARGET)
+    if (!emscripten_is_main_runtime_thread()) {
+#if defined(MC_PC_TARGET)
+        PcPtrArgs pa = { tex, crop };
+        pc_gl_submit_sync(pc_present_on_main, &pa);
+        wgl2_present_finish(tex);
+        return;
+#else
+        emscripten_sync_run_in_main_runtime_thread(EM_FUNC_SIG_VII, wgl2_present_on_main,
+                                                   (int)(uintptr_t)tex, (int)(uintptr_t)crop);
+        wgl2_present_finish(tex);
+        return;
+#endif
+    }
+#endif
+    wgl2_present_local(tex, crop);
+    wgl2_present_finish(tex);
 }
 
 void backend_texture_destroyed(NvnTexture *tex) {

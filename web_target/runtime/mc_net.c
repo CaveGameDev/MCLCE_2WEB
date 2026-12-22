@@ -660,14 +660,16 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         const uint8_t *abuf = ipc_in_area(req, 0, &asz);
         NetSock *sk = net_sock_from_fd(fd);
         if (!sk) { ret = -1; err = BERR_EBADF; break; }
-        if (!sk->is_dgram) {
-            // TCP is not tunneled in phase 1.
-            ret = -1; err = BERR_ENETUNREACH;
-            break;
-        }
         uint8_t ip[4];
         uint16_t port = 0;
         if (parse_sockaddr(abuf, asz, ip, &port) != 0) { ret = -1; err = BERR_EINVAL; break; }
+        if (!sk->is_dgram) {
+            // TCP is not tunneled in phase 1.
+            LOG("[mc_net] bsd TCP Connect %u.%u.%u.%u:%u -> ENETUNREACH\n",
+                ip[0], ip[1], ip[2], ip[3], (unsigned)port);
+            ret = -1; err = BERR_ENETUNREACH;
+            break;
+        }
         memcpy(sk->peer_ip, ip, 4);
         sk->peer_port = port;
         sk->connected = 1;
@@ -825,9 +827,15 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         break;
     }
 
-    default:
+    default: {
+        static uint64_t seen_mask;
+        if (cmd < 64u && !(seen_mask & (1ull << cmd))) {
+            seen_mask |= 1ull << cmd;
+            LOG("[mc_net] bsd unknown cmd %u\n", cmd);
+        }
         ret = -1; err = BERR_ENOSYS;
         break;
+    }
     }
 
     bsd_reply(resp, ret, err);

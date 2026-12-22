@@ -14,6 +14,8 @@
 #include "cpu.h"
 #include "hle_registry.h"
 
+#define MC_WEAK __attribute__((weak))
+
 // ---- Telemetry (no-ops) ----------------------------------------------------
 void acnh_clock_tick(int clk) { (void)clk; }
 int64_t acnh_clock_get(int clk) { (void)clk; return 0; }
@@ -120,34 +122,34 @@ void game_hot_hle_t53_wave_q4_register(void) {}
 
 // ---- Weak fallbacks for ACNH-only / Wii U-only hooks ------------------------
 // ACNH game HLEs referenced by loader.c override tables (addresses never exist in MC).
-__attribute__((weak)) void hle_game_010d45c0(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_017371c0(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_0174d230(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_01768dc0(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_029d7540(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_02a08280(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_02a08370(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_0311eda0(Cpu *c) { (void)c; }
-__attribute__((weak)) void hle_game_02ab7c60(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_010d45c0(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_017371c0(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_0174d230(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_01768dc0(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_029d7540(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_02a08280(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_02a08370(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_0311eda0(Cpu *c) { (void)c; }
+MC_WEAK void hle_game_02ab7c60(Cpu *c) { (void)c; }
 
 // Service/input registration hooks normally implemented by Wii U HLE modules
 // (input_wiiu.c, vi_wiiu.c, movie_wiiu.c, swkbd_pl_ngc.c, audio_wiiu.c, nfc_wiiu.c).
 // On the web target these are replaced by browser shims later; no-op for now.
-__attribute__((weak)) void hle_input_register(void) {}
-__attribute__((weak)) void hle_movie_register(void) {}
-__attribute__((weak)) void hle_swkbd_pl_ngc_register(void) {}
-__attribute__((weak)) void hle_vi_register(void) {}
-__attribute__((weak)) void svc_audio_register(void) {}
-__attribute__((weak)) void svc_nfc_register(void) {}
+MC_WEAK void hle_input_register(void) {}
+MC_WEAK void hle_movie_register(void) {}
+MC_WEAK void hle_swkbd_pl_ngc_register(void) {}
+MC_WEAK void hle_vi_register(void) {}
+MC_WEAK void svc_audio_register(void) {}
+MC_WEAK void svc_nfc_register(void) {}
 
 // Rumble stubs (Wii U GamePad rumble; no-op on web).
-__attribute__((weak)) void wiiu_rumble_send(uint32_t handle, const WiiuRumbleValue *val) { (void)handle; (void)val; }
-__attribute__((weak)) WiiuRumbleValue wiiu_rumble_get(uint32_t handle) { WiiuRumbleValue v; (void)handle; v.low_amp = 0.0f; v.low_hz = 0.0f; v.high_amp = 0.0f; v.high_hz = 0.0f; return v; }
-__attribute__((weak)) void wiiu_rumble_permit(bool allowed) { (void)allowed; }
-__attribute__((weak)) bool wiiu_rumble_permitted(void) { return false; }
-__attribute__((weak)) int wiiu_rumble_side(uint32_t handle) { (void)handle; return 0; }
+MC_WEAK void wiiu_rumble_send(uint32_t handle, const WiiuRumbleValue *val) { (void)handle; (void)val; }
+MC_WEAK WiiuRumbleValue wiiu_rumble_get(uint32_t handle) { WiiuRumbleValue v; (void)handle; v.low_amp = 0.0f; v.low_hz = 0.0f; v.high_amp = 0.0f; v.high_hz = 0.0f; return v; }
+MC_WEAK void wiiu_rumble_permit(bool allowed) { (void)allowed; }
+MC_WEAK bool wiiu_rumble_permitted(void) { return false; }
+MC_WEAK int wiiu_rumble_side(uint32_t handle) { (void)handle; return 0; }
 
 // Wii U shutdown/input hooks referenced by runtime_bridge.c (no-op on web).
-__attribute__((weak)) void audio_wiiu_shutdown(void) {}
-__attribute__((weak)) void vi_wiiu_shutdown(void) {}
-__attribute__((weak)) void wiiu_input_poll(void) {}
+MC_WEAK void audio_wiiu_shutdown(void) {}
+MC_WEAK void vi_wiiu_shutdown(void) {}
+MC_WEAK void wiiu_input_poll(void) {}

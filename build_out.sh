@@ -2,8 +2,9 @@
 # build_out.sh — package the browser build into ./out (root dist).
 #
 #   out/  contains index.html, recomp.js, recomp.wasm, recomp.data, shell/,
-#         web/, sw.js (range + COOP/COEP service worker), shell/sw_register.js
-#         and serve.py (standalone localhost server, Python stdlib only).
+#         web/, assets/client.data.NNN (25 MiB archive chunks), sw.js (range +
+#         COOP/COEP service worker), shell/sw_register.js and serve.py
+#         (standalone localhost server, Python stdlib only).
 #
 # Usage:
 #   bash build_out.sh                     # package build/web_browser -> out/
@@ -90,7 +91,23 @@ echo "[out] cleaning $OUT"
 # Update in place: on Windows a running out/serve.py keeps out/ as its cwd,
 # so the out/ directory itself must not be removed; only its contents.
 mkdir -p "$OUT"
-find "$OUT" -mindepth 1 -maxdepth 1 ! -name 'serve.py' -exec rm -rf {} + 2>/dev/null || true
+find "$OUT" -mindepth 1 -maxdepth 1 ! -name 'serve.py' ! -name 'serve.ps1' -exec rm -rf {} + 2>/dev/null || true
+if [ "$WITH_DATA" != "1" ]; then
+  # client.data is the only asset source: make sure no stale loose asset folders remain.
+  for stale in "$OUT/romfs" "$OUT/exefs"; do
+    if [ -e "$stale" ]; then
+      for _try in 1 2 3; do
+        rm -rf "$stale" 2>/dev/null || true
+        [ ! -e "$stale" ] && break
+        sleep 1
+      done
+      if [ -e "$stale" ]; then
+        echo "[out] ERROR: could not remove stale $stale; out/ would not read assets from client.data" >&2
+        exit 1
+      fi
+    fi
+  done
+fi
 mkdir -p "$OUT/shell" "$OUT/web"
 
 cp -f "$SRC/index.html" "$OUT/index.html"
@@ -125,11 +142,17 @@ if [ -d "$ROMFS" ] && [ -f "$PACKER" ]; then
     echo "[out] packing client.data (~500 MB) ..."
     "$PY" "$PACKER" "$DATA_CACHE" "$ROOT"
   fi
-  cp -f "$DATA_CACHE" "$OUT/client.data"
+  # Split client.data into 25 MiB chunk files under assets/ (client.data.000,
+  # client.data.001, ...) plus assets/client.data.json (chunk manifest).
+  # serve.py and sw.js read the archive from these chunks.
+  rm -f "$OUT/client.data"
+  mkdir -p "$OUT/assets"
+  "$PY" "$ROOT/tools/split_client_data.py" "$DATA_CACHE" "$OUT/assets" 25
   cp -f "$ROOT/build/client.index" "$OUT/client.index"
   cp -f "$ROOT/build/romfs_manifest.json" "$OUT/romfs_manifest.json"
-  # Bake the client.data file table into sw.js so the worker needs no extra fetch.
-  "$PY" "$ROOT/tools/inject_client_index.py" "$OUT/sw.js" "$OUT/client.index"
+  # Bake the client.data file table and chunk manifest into sw.js so the worker
+  # needs no extra fetch.
+  "$PY" "$ROOT/tools/inject_client_index.py" "$OUT/sw.js" "$OUT/client.index" "$OUT/assets/client.data.json"
 else
   echo "[out] WARNING: assets not found ($ROMFS); out/client.data not packed" >&2
 fi
@@ -139,6 +162,7 @@ if [ "$WITH_DATA" = "1" ]; then
   if [ -d "$ROMFS" ]; then
     echo "[out] copying romfs (~500 MB) and exefs ..."
     rm -f "$OUT/client.data" "$OUT/client.index" "$OUT/romfs_manifest.json"
+    rm -rf "$OUT/assets"
     cp -R "$ROMFS" "$OUT/romfs"
     if [ -d "$EXEFS" ]; then cp -R "$EXEFS" "$OUT/exefs"; fi
     "$PY" "$OUT/serve.py" --write-manifest "$OUT/romfs_manifest.json"
@@ -160,11 +184,12 @@ isolation for SharedArrayBuffer) and answers HTTP Range requests for /romfs,
 /exefs and other files even when the server ignores Range.  The page reloads
 once after the service worker takes control.
 
-The game assets (romfs + exefs) are packed in ./client.data.  serve.py answers
-/romfs/* and /exefs/* (with HTTP Range) straight from that file, so this folder
-runs by itself: copy out/ anywhere and run  python serve.py 8765 .
-(Without client.data, serve.py falls back to ./romfs + ./exefs folders or to
-the repo's nsp_decrypted/program/*.)
+The game assets (romfs + exefs) are packed in ./assets/client.data.000 ..
+(25 MiB chunks, manifest ./assets/client.data.json).  serve.py answers
+/romfs/* and /exefs/* (with HTTP Range) straight from those chunks, so this
+folder runs by itself: copy out/ anywhere and run  python serve.py 8765 .
+(A single ./client.data file is also accepted; without any archive, serve.py
+falls back to ./romfs + ./exefs folders or to the repo's nsp_decrypted/program/*.)
 EOF
 
 # --- summary ----------------------------------------------------------------

@@ -6,6 +6,7 @@
 #if defined(__EMSCRIPTEN__) || defined(MC_WEB_TARGET)
 
 #include <emscripten/emscripten.h>
+#include <emscripten/threading.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -31,9 +32,39 @@ static volatile uint64_t s_log_frame_count = 0;
 static volatile uint32_t s_log_draws = 0;
 static volatile int s_proc_state = 0; // 0 foreground, 1 background, 2 exiting
 
+#if defined(__EMSCRIPTEN_PTHREADS__)
+static void wiiu_log_on_main(void *s) {
+    fputs((const char *)s, stderr);
+    fflush(stderr);
+    free(s);
+}
+#endif
 void wiiu_log(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    if (!emscripten_is_main_runtime_thread()) {
+        /* On pthread workers every stdio write turns into a proxied fd_write
+           syscall to the main runtime thread, and vfprintf holds the stderr
+           FILE lock while that proxy blocks.  If the main thread is executing
+           a worker's GL-batch proxy call and logs too, both sides deadlock.
+           Format into a local buffer and queue an async print on the main
+           runtime thread (no stdio lock, no blocking syscall on the worker). */
+        char buf[4096];
+        int n = vsnprintf(buf, sizeof buf, fmt, ap);
+        va_end(ap);
+        if (n > 0) {
+            if (n >= (int)sizeof buf) n = (int)sizeof buf - 1;
+            buf[n] = 0;
+            char *cp = (char *)malloc((size_t)n + 1u);
+            if (cp) {
+                memcpy(cp, buf, (size_t)n + 1u);
+                emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_VI, wiiu_log_on_main, cp);
+            }
+        }
+        return;
+    }
+#endif
     vfprintf(stderr, fmt, ap);
     va_end(ap);
     fflush(stderr);
@@ -370,6 +401,9 @@ static void *web_thread_trampoline(void *p) {
 WiiuThread *wiiu_thread_create(const char *name, WiiuThreadFn fn, void *arg,
                                size_t stack_size, int priority, int core_affinity) {
     (void)name; (void)stack_size; (void)priority; (void)core_affinity;
+#if !defined(__EMSCRIPTEN_PTHREADS__)
+    (void)name;
+#endif
     WiiuThread *t = (WiiuThread *)calloc(1, sizeof *t);
     if (!t) return NULL;
     t->fn = fn;

@@ -2523,6 +2523,16 @@ static uint32_t g_dbg_tmo_n = 0u;
 static uint32_t g_dbg_ev_n = 0u;
 static uint32_t g_dbg_mainw_n = 0u;
 
+// Per-frame wait/signal trace lines are off unless MC_KWAIT_TRACE=1 is set.
+static int g_kwait_trace = -1;
+static int kwait_trace_on(void) {
+    if (g_kwait_trace < 0) {
+        const char *e = getenv("MC_KWAIT_TRACE");
+        g_kwait_trace = (e && e[0] && e[0] != '0') ? 1 : 0;
+    }
+    return g_kwait_trace;
+}
+
 static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout) {
     wiiu_mutex_lock(g_klock);
     KThread *t = get_cur_thread();
@@ -2531,7 +2541,7 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     uint64_t tr_t0 = tr ? wiiu_time_ns() : 0ull;
     if (tr) {
         uint32_t mn = __atomic_add_fetch(&g_dbg_mainw_n, 1u, __ATOMIC_RELAXED);
-        tr_log = (mn <= 4u) || ((mn % 200u) == 0u);
+        tr_log = kwait_trace_on() && ((mn <= 4u) || ((mn % 200u) == 0u));
         if (tr_log) {
         char bt_buf[128];
         kfmt_bt(bt_buf, sizeof(bt_buf), &t->cpu);
@@ -2539,8 +2549,10 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
             mn, (unsigned long long)key, (unsigned long long)mutex,
             (long long)(timeout >= 0 ? timeout / 1000000 : -1), bt_buf);
         }
-        g_dbg_watch_key = key;
-        g_dbg_sig_n = 0u;
+        if (kwait_trace_on()) {
+            g_dbg_watch_key = key;
+            g_dbg_sig_n = 0u;
+        }
         if (tr_log && mutex >= GUEST_LO && mutex + 0x20ull < kernel_arena_hi_safe()) {
             uint64_t own = g_ld64(mutex + 0x10ull);
             uint32_t cnt = g_ld32(mutex + 0x18ull);
@@ -2580,13 +2592,13 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
     if (tr) {
         if (tr_log) LOG("[kwait] main prw woke r=%u waited_ms=%llu\n", (unsigned)r,
             (unsigned long long)((wiiu_time_ns() - tr_t0) / 1000000ull));
-    } else if (key == 0x2e92b84ull && g_dbg_watch_key == 0x2e92af4ull) {
+    } else if (kwait_trace_on() && key == 0x2e92b84ull && g_dbg_watch_key == 0x2e92af4ull) {
         uint32_t dn = __atomic_add_fetch(&g_dbg_ev_n, 1u, __ATOMIC_RELAXED);
         if (dn <= 6u || (dn % 200u) == 0u) {
             LOG("[kwait] evwait#%u thr=%llu req_us=%lld\n", dn,
                 (unsigned long long)(t ? t->id : 0ull), (long long)(timeout / 1000));
         }
-    } else if (timeout >= 0 && timeout <= 20000000ll) {
+    } else if (kwait_trace_on() && timeout >= 0 && timeout <= 20000000ll) {
         uint32_t dn = __atomic_add_fetch(&g_dbg_tmo_n, 1u, __ATOMIC_RELAXED);
         if (dn <= 24u || (dn % 400u) == 0u) {
             LOG("[kwait] tmo#%u thr=%llu key=0x%llx req_us=%lld got_us=%llu r=%u\n",
@@ -2656,7 +2668,7 @@ static uint32_t svc_wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t
 static void svc_signal_process_wide_key(uint64_t key, int32_t count) {
     wiiu_mutex_lock(g_klock);
     KThread **key_bucket = &g_waitlist_ht[waitlist_bucket(key)];
-    if (g_dbg_watch_key && key == g_dbg_watch_key) {
+    if (g_dbg_watch_key && key == g_dbg_watch_key && kwait_trace_on()) {
         g_dbg_sig_n++;
         if (g_dbg_sig_n <= 4u || (g_dbg_sig_n % 200u) == 0u) {
             int nw = 0;
@@ -2679,7 +2691,7 @@ static void svc_signal_process_wide_key(uint64_t key, int32_t count) {
             }
         }
         if (!best) break;
-        if (kernel_is_main_thread(best)) {
+        if (kernel_is_main_thread(best) && kwait_trace_on()) {
             KThread *cur_sig = get_cur_thread();
             char sbt[128];
             kfmt_bt(sbt, sizeof(sbt), cur_sig ? &cur_sig->cpu : NULL);
@@ -2807,7 +2819,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
     uint32_t r;
     bool tr = (t && kernel_is_main_thread(t));
     uint64_t tr_t0 = tr ? wiiu_time_ns() : 0ull;
-    if (tr) {
+    if (tr && kwait_trace_on()) {
         char hb[192];
         int hp = 0;
         hb[0] = '\0';
@@ -2858,7 +2870,7 @@ static uint32_t svc_wait_synchronization(uint64_t handles_ptr, int32_t count, in
     }
 out:
     wiiu_mutex_unlock(g_klock);
-    if (tr) {
+    if (tr && kwait_trace_on()) {
         LOG("[kwait] main wait done r=%u idx=%d waited_ms=%llu\n", (unsigned)r, (int)*out_index,
             (unsigned long long)((wiiu_time_ns() - tr_t0) / 1000000ull));
     }

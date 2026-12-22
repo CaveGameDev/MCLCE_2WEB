@@ -113,7 +113,12 @@ EM_JS(void, mc_input_js_rumble, (double low, double high), {
 
 #else  // !__EMSCRIPTEN__
 
+#if defined(MC_PC_TARGET)
+extern int pc_input_poll_raw(int32_t *raw);
+static int mc_input_js_poll_raw(int32_t *raw) { return pc_input_poll_raw(raw); }
+#else
 static int mc_input_js_poll_raw(int32_t *raw) { (void)raw; return 0; }
+#endif
 static void mc_input_js_bind_shared(int32_t ptr) { (void)ptr; }
 static void mc_input_js_rumble(double low, double high) { (void)low; (void)high; }
 
@@ -236,6 +241,13 @@ uint64_t mc_input_shmem_ga(void) {
     return g_shmem_ga;
 }
 
+// Current hotbar slot (0..8) derived from the queued L/R cycle steps.
+int mc_input_hotbar_slot(void) {
+    uint32_t r = __atomic_load_n(&g_hb_done_r, __ATOMIC_RELAXED);
+    uint32_t l = __atomic_load_n(&g_hb_done_l, __ATOMIC_RELAXED);
+    return (int)((r + 9u * 1024u - l) % 9u);
+}
+
 // ============================================================================
 // Polling / direct state API
 // ============================================================================
@@ -276,8 +288,18 @@ void mc_input_poll(void) {
         g_state.mouse_dy = raw[13];
         g_state.mouse_wheel = raw[14];
         g_state.mouse_buttons = (uint32_t)raw[15];
-        g_state.hb_seq_l = (uint32_t)raw[16];
-        g_state.hb_seq_r = (uint32_t)raw[17];
+        {
+            // The page/PC input reports monotonic hotbar request counters.
+            // If a source resets or stalls (counter goes backwards or jumps an
+            // absurd distance), resync the consumed counters instead of
+            // letting the difference replay shoulder presses forever.
+            uint32_t nl = (uint32_t)raw[16], nr = (uint32_t)raw[17];
+            int32_t dl = (int32_t)(nl - g_hb_done_l), dr = (int32_t)(nr - g_hb_done_r);
+            if (dl < 0 || dl > 64) g_hb_done_l = nl;
+            if (dr < 0 || dr > 64) g_hb_done_r = nr;
+            g_state.hb_seq_l = nl;
+            g_state.hb_seq_r = nr;
+        }
         g_state.connected = 1u;
     }
     mc_mirror_locked();
@@ -360,35 +382,22 @@ static uint64_t mc_buttons_with_stick_dirs(void) {
 // Hotbar cycle buttons (L = cycle left, R = cycle right) requested by the page
 // (mouse wheel, Digit1..9).  JS only increments monotonic request counters (the
 // HID HLE can run in a worker realm without window.MCInput); this state machine
-// runs on the game's HID samples: each step is pressed for a short time, then
-// released, so the game sees one clean button edge per step even when its
-// frames are slow.
-#define MC_HB_PRESS_NS   200000000ull   // 200 ms pressed
-#define MC_HB_RELEASE_NS 150000000ull   // 150 ms released before the next step
+// runs on the game's HID samples.  A step is reported pressed for exactly ONE
+// HID sample and then released: the game cycles the hotbar once per press and
+// auto-repeats while the shoulder is held, so a long hold scrolled the whole
+// bar (and a queued burst of holds looped it).  Between steps the button stays
+// released so the next step is a clean press edge.
+#define MC_HB_RELEASE_NS 120000000ull   // 120 ms released before the next step
 static uint64_t mc_hotbar_poll(void) {
     uint64_t now = wiiu_time_ns();
     if (g_hb_phase == 1) {
-        if (now && g_hb_t0 && (now - g_hb_t0) >= MC_HB_PRESS_NS) { g_hb_phase = 2; g_hb_t0 = now; return 0ull; }
-        return g_hb_bit;
+        // The press was reported on the previous sample: release it now.
+        g_hb_phase = 2; g_hb_t0 = now; g_hb_bit = 0ull;
+        return 0ull;
     }
     if (g_hb_phase == 2) {
-        if (!now || !g_hb_t0 || (now - g_hb_t0) >= MC_HB_RELEASE_NS) {
-            g_hb_phase = 0; g_hb_bit = 0ull;
-            if (g_state.hb_seq_r != g_hb_done_r) {
-                g_hb_done_r++;
-                g_hb_bit = 1ull << MC_BTN_R;
-                g_hb_phase = 1; g_hb_t0 = now;
-                return g_hb_bit;
-            }
-            if (g_state.hb_seq_l != g_hb_done_l) {
-                g_hb_done_l++;
-                g_hb_bit = 1ull << MC_BTN_L;
-                g_hb_phase = 1; g_hb_t0 = now;
-                return g_hb_bit;
-            }
-            return 0ull;
-        }
-        return 0ull;
+        if (now && g_hb_t0 && (now - g_hb_t0) < MC_HB_RELEASE_NS) return 0ull;
+        g_hb_phase = 0; g_hb_bit = 0ull;
     }
     if (g_state.hb_seq_r != g_hb_done_r) {
         g_hb_done_r++;

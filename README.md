@@ -102,3 +102,33 @@ python tools/build_shaders.py     # -> web_target/runtime/mc_shaders.h
 - Third-party components keep their own licenses: `switch-wiiu-recomp-main/`,
   `tools/external/lz4-1.10.0/`, `tools/external/zstd-1.5.6/` and
   `tools/external/refs/lasrecomp-maxwell/`.
+
+## PC client (native Windows build)
+
+`pc/` holds the native Windows client (one exe + ANGLE DLLs, no WebView):
+recompiled C game code + the same runtime, compiled with MinGW-w64.
+
+```bash
+bash pc/build_pc.sh        # -> pc/mc.exe (uses out/assets or out/client.index)
+pc/mc.exe
+```
+
+Input: WASD move, Space jump / confirm, mouse look (click/drag in the game
+view locks the mouse), left button = mine (ZR), right button = place (ZL),
+wheel = hotbar, Esc = pause menu, Q = back (B), digits 1-9 = hotbar slot,
+PageUp/PageDown = hotbar. The Windows "switch primary and secondary buttons"
+setting is respected. `pc/README.txt` has the details.
+
+## Multiplayer relay worker
+
+`server/` is a Cloudflare Worker (Durable Object per room) that relays
+local-wireless (`ldn:u`) and UDP (`bsd:u`) traffic between players of the
+web/PC port over one WebSocket per player:
+
+```bash
+cd server && npx wrangler deploy
+```
+
+The page bridge `web/mc_net.js` reads the server address from
+`?net=wss://switchserver.banditplaysyt222.workers.dev` (or `window.MC_NET_SERVER`
+/ `localStorage['mc_net.server']`). See `server/README.md`.

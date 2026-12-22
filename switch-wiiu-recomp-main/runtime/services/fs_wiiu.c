@@ -7116,6 +7116,53 @@ static void save_enqueue_commit_sb(const char *path, SaveBuf *sb) {
     save_store_init();
     size_t size = sb ? sb->size : 0u;
 
+#if defined(MC_PC_TARGET)
+    // PC target: write the file straight to disk on the calling thread, like the
+    // log file does (plain fopen/fwrite/fflush/fclose). No async queue, no exit
+    // flush wait, so saves land at once and Exit Game cannot stall on the queue.
+    {
+        wiiu_mutex_lock(g_save_mtx);
+        save_rcache_invalidate_locked(path);
+        save_rcache_check_pressure_locked();
+        uint64_t gen = ++g_save_gen;
+        SaveOverlayEntry *ov = save_overlay_find_locked(path, true);
+        if (ov) {
+            save_buf_release_locked(ov->buf);
+            ov->deleted      = false;
+            ov->disk_pending = false;
+            ov->size         = size;
+            ov->gen          = gen;
+            ov->buf          = save_buf_retain(sb);
+        }
+        wiiu_mutex_unlock(g_save_mtx);
+
+        SaveJob job;
+        memset(&job, 0, sizeof job);
+        snprintf(job.path, sizeof job.path, "%s", path);
+        job.size = size;
+        job.gen  = gen;
+        job.buf  = sb;
+        bool ok = commit_save_job_disk(&job);
+        if (!ok) LOG("[save] PC direct commit failed for %s\n", path);
+
+        wiiu_mutex_lock(g_save_mtx);
+        for (int i = 0; i < SAVE_OVERLAY_MAX; i++) {
+            if (g_save_ov[i].used && g_save_ov[i].gen == gen &&
+                strcmp(g_save_ov[i].path, job.path) == 0) {
+                save_buf_release_locked(g_save_ov[i].buf);
+                g_save_ov[i].buf = NULL;
+                g_save_ov[i].size = 0;
+                g_save_ov[i].disk_pending = false;
+                g_save_ov[i].used = false;
+                break;
+            }
+        }
+        save_buf_release_locked(job.buf);
+        wiiu_mutex_unlock(g_save_mtx);
+        return;
+    }
+#endif
+
     wiiu_mutex_lock(g_save_mtx);
     save_rcache_invalidate_locked(path);
     save_rcache_check_pressure_locked();

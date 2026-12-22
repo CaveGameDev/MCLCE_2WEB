@@ -735,12 +735,12 @@
     if (pulseBtn >= 0 && t < pulseUntil) addBtn(pulseBtn);
 
     // Mouse look -> right stick with a short decaying impulse (~120 ms).
-    // 420 counts per pixel of mouse movement; a fast flick saturates the stick.
+    // 1260 counts per pixel of mouse movement; a fast flick saturates the stick.
     var mdx = Math.round(lookPendX);
     var mdy = Math.round(lookPendY);
     if (lookPendX !== 0 || lookPendY !== 0) {
-      lookRx = clamp(lookPendX * 420, -32767, 32767);
-      lookRy = clamp(-lookPendY * 420, -32767, 32767);
+      lookRx = clamp(lookPendX * 1260, -32767, 32767);
+      lookRy = clamp(-lookPendY * 1260, -32767, 32767);
       lookUntil = t + 120;
       lookPendX = 0;
       lookPendY = 0;

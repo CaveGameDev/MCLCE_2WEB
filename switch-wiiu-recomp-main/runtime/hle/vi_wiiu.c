@@ -38,6 +38,17 @@ uint32_t vi_vsync_handle(void) {
 }
 
 static void vi_signal_vsync_internal(uint64_t now, bool from_gx2) {
+    /* TEMP PROBE: how often vsync is signalled from present vs the fallback pacer. */
+    {
+        static uint64_t vl_gx2, vl_fb, vl_t0;
+        if (from_gx2) vl_gx2++; else vl_fb++;
+        if (vl_t0 == 0ull) vl_t0 = now;
+        if (now - vl_t0 >= 1000000000ull) {
+            LOG("[vlog] vsync/s gx2=%llu fallback=%llu elapsed_ms=%.0f\n",
+                (unsigned long long)vl_gx2, (unsigned long long)vl_fb, (double)(now - vl_t0) * 1e-6);
+            vl_gx2 = 0; vl_fb = 0; vl_t0 = now;
+        }
+    }
     vi_lock();
     g_vsync_count++;
     g_vsync_ns = now;
@@ -174,6 +185,7 @@ static void hle_vi_get_vsync_event(Cpu *c) {
         __atomic_store_n(&g_vsync_running, true, __ATOMIC_RELEASE);
         g_vsync_thread = wiiu_thread_create("ACNHVsync", vsync_thread_main, NULL,
                                             16384, 12, WIIU_CORE_IO);
+        LOG("[vlog] GetDisplayVsyncEvent -> handle 0x%x\n", g_vsync_handle);
     }
     uint64_t sys_ev = c->x[0];
     uint64_t attach_fn = guest_sym("_ZN2nn2os33AttachReadableHandleToSystemEventEPNS0_15SystemEventTypeEjbNS0_14EventClearModeE");

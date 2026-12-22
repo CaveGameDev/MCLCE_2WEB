@@ -30,6 +30,7 @@ Binds 127.0.0.1 only. No directory traversal. No writes.
 import http.server
 import json
 import os
+import re
 import socketserver
 import struct
 import sys
@@ -71,35 +72,92 @@ EXEFS_DIR = pick_dir("exefs", ("nsp_decrypted", "program", "sec0_pfs0"))
 SAVE_DIR = os.path.join(REPO_ROOT, "save") if REPO_ROOT else os.path.join(HERE, "save")
 
 # ---- client.data archive (packed romfs + exefs) ------------------------------
+# The archive is either one file <here>/client.data or a set of 25 MiB chunk
+# files <here>/assets/client.data.000, .001, ... (see tools/split_client_data.py).
 CLIENT_DATA = os.path.join(HERE, "client.data")
+ASSETS_DIR = os.path.join(HERE, "assets")
 ARCHIVE = {}          # "romfs/<rel>" / "exefs/<rel>" -> (offset, size)
 ARCHIVE_SIZE = 0
+ARCHIVE_PARTS = []    # list of (file_path, file_offset, file_size) in archive order
 
 
-def load_client_data(path):
-    global ARCHIVE_SIZE
+def archive_parts():
+    """Return [(path, offset, size)] for the archive (single file or chunks)."""
+    if os.path.isfile(CLIENT_DATA):
+        return [(CLIENT_DATA, 0, os.path.getsize(CLIENT_DATA))]
+    if os.path.isdir(ASSETS_DIR):
+        names = []
+        for name in os.listdir(ASSETS_DIR):
+            if re.match(r"^client\.data\.\d+$", name):
+                names.append(name)
+        names.sort()
+        parts = []
+        off = 0
+        for name in names:
+            p = os.path.join(ASSETS_DIR, name)
+            try:
+                size = os.path.getsize(p)
+            except OSError:
+                continue
+            parts.append((p, off, size))
+            off += size
+        return parts
+    return []
+
+
+def archive_read(off, n):
+    """Read up to n bytes at archive offset off across all archive parts."""
+    out = bytearray()
+    for (p, poff, psize) in ARCHIVE_PARTS:
+        if n <= 0:
+            break
+        if off >= poff + psize:
+            continue
+        if off + n <= poff:
+            break
+        with open(p, "rb") as f:
+            f.seek(off - poff)
+            b = f.read(min(n, poff + psize - off))
+        out += b
+        off += len(b)
+        n -= len(b)
+    return bytes(out)
+
+
+def load_client_data(parts):
+    global ARCHIVE_SIZE, ARCHIVE_PARTS
     try:
-        with open(path, "rb") as f:
-            head = f.read(16)
-            if len(head) < 16 or head[:8] != b"MCDATA1\n":
-                raise ValueError("bad magic")
-            version, count = struct.unpack("<II", head[8:16])
-            if version != 1:
-                raise ValueError("unsupported version %d" % version)
-            for _ in range(count):
-                (plen,) = struct.unpack("<I", f.read(4))
-                name = f.read(plen).decode("utf-8")
-                off, size = struct.unpack("<QQ", f.read(16))
-                ARCHIVE[name] = (off, size)
-            ARCHIVE_SIZE = os.path.getsize(path)
+        ARCHIVE_PARTS = list(parts)
+        ARCHIVE_SIZE = sum(sz for (_p, _o, sz) in ARCHIVE_PARTS)
+        head = archive_read(0, 16)
+        if len(head) < 16 or head[:8] != b"MCDATA1\n":
+            raise ValueError("bad magic")
+        version, count = struct.unpack("<II", head[8:16])
+        if version != 1:
+            raise ValueError("unsupported version %d" % version)
+        pos = 16
+        for _ in range(count):
+            hdr = archive_read(pos, 4)
+            if len(hdr) < 4:
+                raise ValueError("truncated index")
+            (plen,) = struct.unpack("<I", hdr)
+            pos += 4
+            name = archive_read(pos, plen).decode("utf-8")
+            pos += plen
+            ent = archive_read(pos, 16)
+            pos += 16
+            off, size = struct.unpack("<QQ", ent)
+            ARCHIVE[name] = (off, size)
     except Exception as e:
         sys.stderr.write("[serve] client.data not usable (%s); using folders\n" % e)
         ARCHIVE.clear()
+        ARCHIVE_PARTS = []
         ARCHIVE_SIZE = 0
 
 
-if os.path.isfile(CLIENT_DATA):
-    load_client_data(CLIENT_DATA)
+_archive_parts = archive_parts()
+if _archive_parts:
+    load_client_data(_archive_parts)
 
 
 def build_romfs_manifest():
@@ -324,15 +382,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if head or length == 0:
             return
         try:
-            with open(CLIENT_DATA, "rb") as f:
-                f.seek(off + start)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(CHUNK, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            pos = off + start
+            remaining = length
+            for (p, poff, psize) in ARCHIVE_PARTS:
+                if remaining <= 0:
+                    break
+                if pos >= poff + psize:
+                    continue
+                if pos + remaining <= poff:
+                    break
+                with open(p, "rb") as f:
+                    f.seek(pos - poff)
+                    while remaining > 0:
+                        n = min(CHUNK, remaining, poff + psize - pos)
+                        if n <= 0:
+                            break
+                        chunk = f.read(n)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                        pos += len(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -434,8 +504,8 @@ def main():
         if ARCHIVE:
             n_romfs = sum(1 for k in ARCHIVE if k.startswith("romfs/"))
             n_exefs = len(ARCHIVE) - n_romfs
-            print("[serve] client.data: %d files (romfs=%d exefs=%d), %.1f MB" % (
-                len(ARCHIVE), n_romfs, n_exefs, ARCHIVE_SIZE / 1048576.0), flush=True)
+            print("[serve] client.data: %d files (romfs=%d exefs=%d), %.1f MB, %d part(s)" % (
+                len(ARCHIVE), n_romfs, n_exefs, ARCHIVE_SIZE / 1048576.0, len(ARCHIVE_PARTS)), flush=True)
         else:
             print("[serve] /romfs -> %s (%d files)" % (ROMFS_DIR, Handler.manifest_count), flush=True)
             print("[serve] /exefs -> %s" % EXEFS_DIR, flush=True)

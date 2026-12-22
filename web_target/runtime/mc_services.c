@@ -48,6 +48,17 @@ static uint64_t g_mc_layer_ga;
 static uint64_t g_mc_native_window_ga;
 static bool     g_mc_vi_logged_layer;
 
+// Temporary diagnostic: trace account/friends calls made while the guest
+// starts/loads an online session (capped so a poll loop cannot flood the log).
+static int g_mc_svc_trace_budget = 300;
+static void mc_svc_trace(const char *name)
+{
+    if (g_mc_svc_trace_budget > 0) {
+        g_mc_svc_trace_budget--;
+        LOG("[mc-svc] %s\n", name);
+    }
+}
+
 static void hle_mc_vi_initialize(Cpu *c)
 {
     (void)c;
@@ -286,6 +297,7 @@ static void hle_mc_account_get_user_existence(Cpu *c)
 
 static void hle_mc_account_is_network_service_account_available(Cpu *c)
 {
+    mc_svc_trace("account::IsNetworkServiceAccountAvailable");
     // (bool* out, const UserHandle& handle)
     if (c->x[0]) g_st8(c->x[0], 1u);
     c->x[0] = RES_OK;
@@ -293,12 +305,14 @@ static void hle_mc_account_is_network_service_account_available(Cpu *c)
 
 static void hle_mc_account_ensure_network_service_account_available(Cpu *c)
 {
+    mc_svc_trace("account::EnsureNetworkServiceAccountAvailable");
     (void)c;
     c->x[0] = RES_OK;
 }
 
 static void hle_mc_account_get_network_service_account_id(Cpu *c)
 {
+    mc_svc_trace("account::GetNetworkServiceAccountId");
     // (NetworkServiceAccountId* out, const UserHandle& handle)
     if (c->x[0]) g_st64(c->x[0], 0x0000000012345678ull);
     c->x[0] = RES_OK;
@@ -306,6 +320,7 @@ static void hle_mc_account_get_network_service_account_id(Cpu *c)
 
 static void hle_mc_account_get_nickname(Cpu *c)
 {
+    mc_svc_trace("account::GetNickname");
     // (Nickname* out, const Uid& uid) -- Nickname is 0x20 bytes.
     uint64_t out = c->x[0];
     if (out) {
@@ -331,6 +346,7 @@ static void hle_mc_account_load_profile_image(Cpu *c)
 
 static void hle_mc_account_load_token_cache(Cpu *c)
 {
+    mc_svc_trace("account::LoadNetworkServiceAccountIdTokenCache");
     // (size_t* outSize, char* buf, size_t size, const UserHandle& handle)
     if (c->x[0]) g_st64(c->x[0], 0ull);
     c->x[0] = RES_OK;
@@ -338,6 +354,7 @@ static void hle_mc_account_load_token_cache(Cpu *c)
 
 static void hle_mc_account_ensure_token_cache_async(Cpu *c)
 {
+    mc_svc_trace("account::EnsureNetworkServiceAccountIdTokenCacheAsync");
     // (AsyncContext* ctx, const UserHandle& handle)
     if (c->x[0]) g_zero(c->x[0], MC_ASYNC_CONTEXT_BYTES);
     c->x[0] = RES_OK;
@@ -453,6 +470,7 @@ static void hle_mc_friends_user_presence_set_description(Cpu *c)
 
 static void hle_mc_friends_user_presence_commit(Cpu *c)
 {
+    mc_svc_trace("friends::UserPresence::Commit");
     (void)c;
     c->x[0] = RES_OK;
 }
@@ -469,6 +487,7 @@ static void hle_mc_friends_friend_presence_ctor(Cpu *c)
 
 static void hle_mc_friends_get_friend_list(Cpu *c)
 {
+    mc_svc_trace("friends::GetFriendList");
     // (int* outCount, Friend* outFriends, const Uid&, int startIndex, int count, const FriendFilter&)
     if (c->x[0]) g_st32(c->x[0], 0u);
     c->x[0] = RES_OK;
@@ -476,12 +495,14 @@ static void hle_mc_friends_get_friend_list(Cpu *c)
 
 static void hle_mc_friends_update_friend_info(Cpu *c)
 {
+    mc_svc_trace("friends::UpdateFriendInfo");
     (void)c;
     c->x[0] = RES_OK;
 }
 
 static void hle_mc_friends_declare_open_session(Cpu *c)
 {
+    mc_svc_trace("friends::DeclareOpenOnlinePlaySession");
     (void)c;
     c->x[0] = RES_OK;
 }

@@ -296,6 +296,9 @@ async function handleRange(req, url, rangeHeader) {
 // ---------------------------------------------------------------------------
 // Inlined by build_out.sh: { "size": N, "files": { "romfs/...": [off, len] } }
 var MC_CLIENT_INDEX = /*__MC_CLIENT_INDEX__*/null;
+// Chunk layout of client.data (inlined by build_out.sh):
+// { "size": N, "chunk_size": C, "count": K, "base": "assets/client.data." }
+var MC_CLIENT_CHUNKS = /*__MC_CLIENT_CHUNKS__*/null;
 var clientIndexP = null;
 function loadClientIndex() {
   if (MC_CLIENT_INDEX && MC_CLIENT_INDEX.files) return Promise.resolve(MC_CLIENT_INDEX);
@@ -324,6 +327,88 @@ function manifestFromArchive(idx) {
 // Serve /romfs/<rel> or /exefs/<rel> from client.data with a Range request on
 // the archive.  Works when the host supports Range (serve.py, most static
 // hosts); returns null when the path is not in the archive.
+function clientChunks() {
+  return (MC_CLIENT_CHUNKS && MC_CLIENT_CHUNKS.count > 0) ? MC_CLIENT_CHUNKS : null;
+}
+
+function chunkPad3(n) {
+  var s = String(n);
+  while (s.length < 3) s = '0' + s;
+  return s;
+}
+
+function chunkUrl(ci) {
+  var ch = clientChunks();
+  return (ch.base || 'assets/client.data.') + chunkPad3(ci);
+}
+
+// Byte range [rs, re] inside chunk ci for archive range [off, off+len-1].
+function chunkPieceBounds(ci, first, last, off, len) {
+  var ch = clientChunks();
+  var cs = ch.chunk_size;
+  var ciSize = Math.min(cs, ch.size - ci * cs);
+  var rs = (ci === first) ? (off - first * cs) : 0;
+  var re = (ci === last) ? ((off + len - 1) - last * cs) : (ciSize - 1);
+  return { rs: rs, re: re, size: ciSize };
+}
+
+async function fetchChunkPiece(ci, rs, re, ciSize) {
+  var res = await fetch('/' + chunkUrl(ci), {
+    headers: { 'Range': 'bytes=' + rs + '-' + re },
+    cache: 'no-store'
+  });
+  if (res.status === 206) return res.body;
+  if (res.status === 200 && rs === 0 && re === ciSize - 1) return res.body;
+  if (res.body) { try { await res.body.cancel(); } catch (e) {} }
+  return null;
+}
+
+// Returns { body: ReadableStream } for archive bytes [off, off+len-1], or
+// { bytes: Uint8Array } when the host has no Range support (Cache Storage
+// fallback), or null when the archive is not available.
+async function archiveBody(off, len) {
+  var ch = clientChunks();
+  if (!ch) {
+    var res = await fetch('/client.data', {
+      headers: { 'Range': 'bytes=' + off + '-' + (off + len - 1) },
+      cache: 'no-store'
+    });
+    if (res.status === 206) return { body: res.body };
+    if (res.body) { try { await res.body.cancel(); } catch (e) {} }
+    var bytes0 = await readCachedArchive(off, len);
+    return bytes0 ? { bytes: bytes0 } : null;
+  }
+  var cs = ch.chunk_size;
+  var first = Math.floor(off / cs);
+  var last = Math.floor((off + len - 1) / cs);
+  var b0 = chunkPieceBounds(first, first, last, off, len);
+  var firstBody = await fetchChunkPiece(first, b0.rs, b0.re, b0.size);
+  if (!firstBody) {
+    // Host ignores Range (e.g. `python -m http.server`): cache chunks and read
+    // from Cache Storage.
+    var bytes = await readChunkedArchive(off, len);
+    return bytes ? { bytes: bytes } : null;
+  }
+  if (first === last) return { body: firstBody };
+  var curReader = firstBody.getReader();
+  var nextCi = first + 1;
+  var stream = new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        var step = await curReader.read();
+        if (!step.done) { controller.enqueue(step.value); return; }
+        if (nextCi > last) { controller.close(); return; }
+        var b = chunkPieceBounds(nextCi, first, last, off, len);
+        var nb = await fetchChunkPiece(nextCi, b.rs, b.re, b.size);
+        if (!nb) { controller.error(new Error('client.data chunk ' + nextCi + ' read failed')); return; }
+        curReader = nb.getReader();
+        nextCi++;
+      }
+    }
+  });
+  return { body: stream };
+}
+
 async function archiveFetch(pathname, rangeSpec, isHead) {
   var idx = await loadClientIndex();
   if (!idx) return null;
@@ -335,39 +420,30 @@ async function archiveFetch(pathname, rangeSpec, isHead) {
   if (rng === 'invalid') return range416(size);
   var start = rng ? rng.start : 0;
   var end = rng ? rng.end : size - 1;
-  var res = await fetch('/client.data', {
-    headers: { 'Range': 'bytes=' + (e[0] + start) + '-' + (e[0] + end) },
-    cache: 'no-store'
-  });
-  var body = null;
-  if (res.status === 206) {
-    body = res.body;
-  } else {
-    // Host ignores Range (e.g. `python -m http.server`): download client.data
-    // once into Cache Storage chunks, then answer reads from there.
-    try { if (res.body) await res.body.cancel(); } catch (err) {}
-    var bytes = await readCachedArchive(e[0] + start, end - start + 1);
-    if (!bytes) {
-      return new Response(
-        'client.data needs HTTP Range support on this server. Run the bundled server instead: python serve.py 8765\n',
-        { status: 501, statusText: 'Not Implemented', headers: isoHeaders('text/plain; charset=utf-8') });
-    }
-    body = isHead ? null : bytes;
-  }
   var h = isoHeaders(mimeFor(pathname) || 'application/octet-stream');
   h.set('Accept-Ranges', 'bytes');
   h.set('Content-Length', String(end - start + 1));
+  var status = 200, statusText = 'OK';
   if (rng) {
     h.set('Content-Range', 'bytes ' + start + '-' + end + '/' + size);
-    return new Response(isHead ? null : body, { status: 206, statusText: 'Partial Content', headers: h });
+    status = 206;
+    statusText = 'Partial Content';
   }
-  return new Response(isHead ? null : body, { status: 200, statusText: 'OK', headers: h });
+  if (isHead) return new Response(null, { status: status, statusText: statusText, headers: h });
+  var got = await archiveBody(e[0] + start, end - start + 1);
+  if (!got) {
+    return new Response(
+      'client.data needs HTTP Range support on this server. Run the bundled server instead: python serve.py 8765\n',
+      { status: 501, statusText: 'Not Implemented', headers: isoHeaders('text/plain; charset=utf-8') });
+  }
+  return new Response(got.bytes ? got.bytes : got.body, { status: status, statusText: statusText, headers: h });
 }
 
-// Cache Storage chunk cache for client.data on Range-less hosts.
+// Cache Storage chunk cache for the archive on Range-less hosts.
 var CD_CHUNK = 4 * 1024 * 1024;
 var cdCacheP = null;
 var cdReadyP = null;
+var cdPieceP = {};
 
 function cdCache() {
   if (!cdCacheP) cdCacheP = caches.open('mc-client-data-v1').catch(function () { return null; });
@@ -420,6 +496,61 @@ async function ensureArchiveChunks() {
     }
   })();
   return cdReadyP;
+}
+
+// Chunk-file fallback: fetch each assets/client.data.NNN once, cache it, then
+// answer arbitrary archive reads from the cached chunk bytes.
+async function cachedChunk(ci) {
+  var cache = await cdCache();
+  if (!cache) return null;
+  var key = '/__mc_cd/chunk/' + ci;
+  try {
+    var hit = await cache.match(key);
+    if (hit) return new Uint8Array(await hit.arrayBuffer());
+  } catch (e) {}
+  if (!cdPieceP[ci]) {
+    cdPieceP[ci] = (async function () {
+      try {
+        var res = await fetch('/' + chunkUrl(ci), { cache: 'no-store' });
+        if (!res.ok) return null;
+        var ch = clientChunks();
+        var cs = ch.chunk_size;
+        var want = Math.min(cs, ch.size - ci * cs);
+        var u8 = new Uint8Array(await res.arrayBuffer());
+        if (u8.length > want) u8 = u8.subarray(0, want);
+        try {
+          await cache.put(key, new Response(u8, {
+            headers: { 'Content-Type': 'application/octet-stream' }
+          }));
+        } catch (e) {}
+        return u8;
+      } catch (e) {
+        cdPieceP[ci] = null;
+        return null;
+      }
+    })();
+  }
+  return await cdPieceP[ci];
+}
+
+async function readChunkedArchive(off, len) {
+  if (!(len > 0)) return new Uint8Array(0);
+  var ch = clientChunks();
+  if (!ch) return null;
+  var cs = ch.chunk_size;
+  var out = new Uint8Array(len), pos = 0, cur = off, end = off + len;
+  while (cur < end) {
+    var ci = Math.floor(cur / cs);
+    var u8 = await cachedChunk(ci);
+    if (!u8) return null;
+    var within = cur - ci * cs;
+    if (within >= u8.length) return null;
+    var take = Math.min(u8.length - within, end - cur);
+    out.set(u8.subarray(within, within + take), pos);
+    pos += take;
+    cur += take;
+  }
+  return out;
 }
 
 async function readCachedArchive(off, len) {

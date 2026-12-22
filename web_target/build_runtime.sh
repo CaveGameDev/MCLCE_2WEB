@@ -25,7 +25,7 @@ if [[ "${1:-}" == "clean" ]]; then rm -rf "${OUT}"; fi
 mkdir -p "${OBJ}"
 
 CFLAGS=(
-  -O1 -std=gnu11 -DMC_WEB_TARGET=1
+  -O2 -std=gnu11 -DMC_WEB_TARGET=1
   -Wno-implicit-function-declaration
   -Wno-int-conversion -Wno-incompatible-pointer-types
   -Wno-pointer-sign -Wno-unused-variable -Wno-unused-function
