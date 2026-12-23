@@ -108,7 +108,7 @@ int pc_fs_init(const char *exe_dir) {
     char save[1200];
     snprintf(save, sizeof save, "%s/save", s_root);
     (mkdir)(save);
-    fprintf(stderr, "[pcfs] root=%s archive=%d files=%d chunks=%d chunk_size=%llu\n",
+    PC_DBG_LOG("[pcfs] root=%s archive=%d files=%d chunks=%d chunk_size=%llu\n",
             s_root, s_disabled ? 0 : 1, s_nentries, s_chunk_count, s_chunk_size);
     return 1;
 }

@@ -99,7 +99,9 @@ static void allocate_guest_arena(uint64_t heap_max) {
     size_t total = pad + (size_t)GUEST_SIZE;
     uint8_t *raw = (uint8_t *)malloc(total);
     if (!raw) {
+#ifdef MC_DEV_BUILD
         fprintf(stderr, "[web] FATAL: malloc(%zu MiB) for guest arena failed\n", total >> 20);
+#endif
         exit(2);
     }
     uintptr_t lo = (uintptr_t)raw + pad;
@@ -110,7 +112,9 @@ static void allocate_guest_arena(uint64_t heap_max) {
         free(raw);
         raw = (uint8_t *)malloc(total + 0x20000u);
         if (!raw) {
+#ifdef MC_DEV_BUILD
             fprintf(stderr, "[web] FATAL: guest arena realloc failed\n");
+#endif
             exit(2);
         }
         lo = ((uintptr_t)raw + pad + 0xFFFFu) & ~(uintptr_t)0xFFFFu;
@@ -340,7 +344,9 @@ static void boot_guest_main(void) {
         uint64_t nnmain  = loader_find_symbol("nnMain");
         uint64_t entry   = startup ? startup : nnmain;
         if (!entry) {
+#ifdef MC_DEV_BUILD
             fprintf(stderr, "[boot] FATAL: neither nn::init::Start, nninitStartup, nor nnMain found\n");
+#endif
             return;
         }
         uint64_t tramp = hle_register("<mc_fallback_boot>", mc_fallback_boot);
@@ -542,6 +548,7 @@ int main(int argc, char **argv) {
         extern void mc_services_register(void) __attribute__((weak));
         extern void mc_os_threads_register(void) __attribute__((weak));
         extern void mc_nvn_shaders_register(void) __attribute__((weak));
+        extern void mc_swkbd_register(void) __attribute__((weak));
         if (mc_extra_hle_register)   mc_extra_hle_register();
         if (mc_fs_register)          mc_fs_register();
         if (mc_input_register)       mc_input_register();
@@ -551,6 +558,7 @@ int main(int argc, char **argv) {
         if (mc_services_register)    mc_services_register();
         if (mc_os_threads_register)  mc_os_threads_register();
         if (mc_nvn_shaders_register) mc_nvn_shaders_register();
+        if (mc_swkbd_register)       mc_swkbd_register();
         // Fallback audio only when the real audio HLE module is absent.
         extern void mc_audio_register(void) __attribute__((weak));
         if (!mc_audio_register) mc_register_audio_fallback_hle();
@@ -572,7 +580,10 @@ int main(int argc, char **argv) {
     return 0;
 #else
     uint64_t frames = 0;
-    while (proc_running() && !kernel_main_finished()) {
+    // PC host: the window X button / WM_CLOSE must end the game loop too.
+    extern int pc_window_should_quit(void) __attribute__((weak));
+    while (proc_running() && !kernel_main_finished() &&
+           !(pc_window_should_quit && pc_window_should_quit())) {
         if (nvn_wiiu_frame_pump) nvn_wiiu_frame_pump();
         else kernel_sched_point();
         frames++;

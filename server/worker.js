@@ -9,16 +9,20 @@
 //   GET /health                 -> {"ok":true,...}
 //   GET /room/<id>?name=<name>  -> WebSocket upgrade (room id: 1..24 of [A-Za-z0-9_-])
 //
-// One Durable Object per room. A room holds up to 8 players (the Switch local
-// wireless node limit). The protocol matches web_target/web/mc_net.js:
+// One Durable Object per room. A room holds up to 32 players and binary
+// datagrams up to 60000 bytes payload. (The Switch local-wireless LDN layer
+// itself still exposes at most 8 peers per console.) The protocol matches
+// web_target/web/mc_net.js:
 //
 //   Text frames are JSON control messages.
 //     server -> client:
 //       {"t":"welcome","room":..,"you":{"node":N,"ip":[a,b,c,d],"mac":[..]},
-//        "peers":[{node,ip,mac,name}...],"host":N,"hostInfo":{...}|null}
+//        "peers":[{node,ip,mac,name}...],"host":N,"hostInfo":{...}|null,
+//        "hosts":[{...}...]}
 //       {"t":"join","peer":{node,ip,mac,name}}
 //       {"t":"leave","node":N}
 //       {"t":"host","host":N,"hostInfo":{...}|null}
+//       {"t":"hosts","hosts":[{...}...]}
 //       {"t":"pong"}
 //     client -> server:
 //       {"t":"adv","channel":C,"nid":"<base64 32B>","sp":"<base64 32B>",
@@ -32,14 +36,15 @@
 //   The server stamps the sender's node id and sends the frame to every other
 //   player in the room. Receivers put it into their bsd:u UDP sockets.
 //
-// hostInfo is the advertised local-wireless network of the lowest-numbered
-// player in the room that created one (ldn CreateNetwork). Other players see it
-// in Scan / Connect through the ldn:u HLE in web_target/runtime/mc_net.c.
+// Every player that creates a local-wireless network (ldn CreateNetwork) is
+// advertised. "hosts" lists all of them sorted by node id; "hostInfo" keeps the
+// lowest-numbered one for older clients. Players see every entry in Scan and
+// connect to the one they pick through the ldn:u HLE in web_target/runtime/mc_net.c.
 
 const ROOM_RE = /^[A-Za-z0-9_-]{1,24}$/;
-const MAX_PLAYERS = 8;
+const MAX_PLAYERS = 32;
 const MAX_NAME = 31;
-const MAX_PAYLOAD = 8192;
+const MAX_PAYLOAD = 60000;
 const MAX_ADV_B64 = 512;   // base64 of 0x180 bytes = 512 chars
 const MAX_KEY_B64 = 64;    // base64 of 32 bytes = 44 chars
 
@@ -96,6 +101,7 @@ export default {
         service: 'switchserver',
         rooms: ['/room/<id>?name=<name>'],
         maxPlayers: MAX_PLAYERS,
+        maxPayload: MAX_PAYLOAD,
       });
     }
     const room = roomSlug(url);
@@ -118,27 +124,30 @@ export class RelayRoom {
     this.room = 'default';
   }
 
-  hostInfo() {
-    let best = null;
+  hostsList() {
+    const out = [];
     for (const c of this.conns.values()) {
       if (!c.adv) continue;
-      if (!best || c.node < best.node) best = c;
-    }
-    if (!best) return { host: 0, hostInfo: null };
-    const a = best.adv;
-    return {
-      host: best.node,
-      hostInfo: {
-        node: best.node,
+      const a = c.adv;
+      out.push({
+        node: c.node,
         channel: a.channel | 0,
         nid: a.nid,
         sp: a.sp,
         adv: a.adv,
         name: a.name,
-        ip: best.ip,
-        mac: best.mac,
-      },
-    };
+        ip: c.ip,
+        mac: c.mac,
+      });
+    }
+    out.sort((x, y) => x.node - y.node);
+    return out;
+  }
+
+  hostInfo() {
+    const list = this.hostsList();
+    if (!list.length) return { host: 0, hostInfo: null, hosts: list };
+    return { host: list[0].node, hostInfo: list[0], hosts: list };
   }
 
   peerList(exceptNode) {
@@ -211,6 +220,7 @@ export class RelayRoom {
       peers: this.peerList(node),
       host: h.host,
       hostInfo: h.hostInfo,
+      hosts: h.hosts,
     });
     this.broadcast({ t: 'join', peer: { node, ip: conn.ip, mac: conn.mac, name } }, server);
 
@@ -227,6 +237,7 @@ export class RelayRoom {
     this.conns.delete(conn.node);
     this.broadcast({ t: 'leave', node: conn.node });
     const h = this.hostInfo();
+    this.broadcast({ t: 'hosts', hosts: h.hosts });
     this.broadcast({ t: 'host', host: h.host, hostInfo: h.hostInfo });
   }
 
@@ -258,6 +269,7 @@ export class RelayRoom {
             conn.adv = null;
           }
           const h = this.hostInfo();
+          this.broadcast({ t: 'hosts', hosts: h.hosts });
           if (h.host !== prevHost || true) {
             this.broadcast({ t: 'host', host: h.host, hostInfo: h.hostInfo });
           }

@@ -76,6 +76,23 @@ extern "C" {
 #define MC_NET_MAX_PAYLOAD      8192u
 #define MC_NET_PEER_MAX         8
 #define MC_NET_PEER_STRIDE      0x40u
+#define MC_NET_HOST_MAX         8
+#define MC_NET_HOST_STRIDE      0x200u
+
+/* Multi-host table (JS->C), filled from the room "hosts" list.  Entry layout:
+ *   +0x00 node u32  +0x04 channel u32  +0x08 advLen u32  +0x0C reserved
+ *   +0x10 ip[4]  +0x14 mac[6]  +0x1A pad[2]  +0x1C name[0x20]
+ *   +0x3C nid[0x20]  +0x5C sp[0x20]  +0x7C adv[0x180]  +0x1FC pad[4]
+ */
+#define MC_NET_HOST_OFF_NODE    0x00u
+#define MC_NET_HOST_OFF_CHAN    0x04u
+#define MC_NET_HOST_OFF_ADV_LEN 0x08u
+#define MC_NET_HOST_OFF_IP      0x10u
+#define MC_NET_HOST_OFF_MAC     0x14u
+#define MC_NET_HOST_OFF_NAME    0x1Cu
+#define MC_NET_HOST_OFF_NID     0x3Cu
+#define MC_NET_HOST_OFF_SP      0x5Cu
+#define MC_NET_HOST_OFF_ADV     0x7Cu
 
 #define MC_NET_OFF_MAGIC        0x000u
 #define MC_NET_OFF_VERSION      0x004u
@@ -100,9 +117,11 @@ extern "C" {
 #define MC_NET_OFF_HOST_NAME    0x0C4u
 #define MC_NET_OFF_SELF_NAME    0x0E4u
 #define MC_NET_OFF_LDN_SEQ      0x104u
+#define MC_NET_OFF_HOST_COUNT   0x108u
 #define MC_NET_OFF_OWN_ADV      0x180u
 #define MC_NET_OFF_HOST_ADV     0x300u
 #define MC_NET_OFF_PEERS        0x480u
+#define MC_NET_OFF_HOSTS        0x1F000u
 #define MC_NET_OFF_TX_HEAD      0x680u
 #define MC_NET_OFF_TX_TAIL      0x684u
 #define MC_NET_OFF_TX_DATA      0x688u
@@ -140,6 +159,7 @@ void mc_net_register(void);
 /* ---- shared mailbox accessors (exported for the page bridge) ------------- */
 uint32_t mc_net_shm_ptr(void);   /* wasm address of the 256 KiB mailbox */
 uint32_t mc_net_shm_size(void);
+void    *mc_net_shm_addr(void);  /* full-width host address (PC target)    */
 int      mc_net_bridge_attached(void);
 
 /* ---- status helpers ------------------------------------------------------ */

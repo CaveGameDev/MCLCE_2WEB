@@ -15,6 +15,7 @@
 #include <string.h>
 #include <time.h>
 
+#define MC_LOG_IMPL
 #include "wiiu_platform.h"
 
 // ============================================================================
@@ -31,6 +32,7 @@ static void wiiu_log_on_main(void *s) {
     free(s);
 }
 #endif
+#ifdef MC_DEV_BUILD
 static FILE *pc_log_file(void) {
     static FILE *f = NULL;
     static int tried = 0;
@@ -41,7 +43,7 @@ static FILE *pc_log_file(void) {
         if (n > 0 && n < sizeof p - 16) {
             char *sl = strrchr(p, 92); /* backslash */
             if (sl) {
-                strcpy(sl + 1, "mc.log");
+                strcpy(sl + 1, "mc_dev.log");
                 f = (fopen)(p, "a");   /* host path: skip the pc_fopen macro */
             }
         }
@@ -61,6 +63,10 @@ void wiiu_log(const char *fmt, ...) {
     fwrite(buf, 1, (size_t)n, stderr);
     fflush(stderr);
 }
+#else
+/* Release build: no log file, no stderr logging. */
+void wiiu_log(const char *fmt, ...) { (void)fmt; }
+#endif
 void wiiu_log_flush(void) { fflush(stderr); }
 void wiiu_log_flush_sync(void) { fflush(stderr); }
 void wiiu_log_set_gpu_diag(uint64_t frame_count, uint32_t frame_draws, uint32_t in_render_pass,

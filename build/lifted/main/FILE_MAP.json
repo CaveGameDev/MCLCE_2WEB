@@ -1,0 +1,1013 @@
+{
+ "generator": "tools/map_lifted_main.py",
+ "chunks": [
+  {
+   "old": "main_000.c",
+   "new": "worldgen_1000000.c",
+   "theme": "worldgen",
+   "first_va": "0x1000000",
+   "last_va": "0x10202fc",
+   "funcs": 500
+  },
+  {
+   "old": "main_001.c",
+   "new": "worldgen_1020304.c",
+   "theme": "worldgen",
+   "first_va": "0x1020304",
+   "last_va": "0x1025c9c",
+   "funcs": 141
+  },
+  {
+   "old": "main_002.c",
+   "new": "core_1025db8.c",
+   "theme": "core",
+   "first_va": "0x1025db8",
+   "last_va": "0x1025db8",
+   "funcs": 1
+  },
+  {
+   "old": "main_003.c",
+   "new": "worldgen_102e704.c",
+   "theme": "worldgen",
+   "first_va": "0x102e704",
+   "last_va": "0x1051a54",
+   "funcs": 425
+  },
+  {
+   "old": "main_004.c",
+   "new": "worldgen_1051b34.c",
+   "theme": "worldgen",
+   "first_va": "0x1051b34",
+   "last_va": "0x10677f0",
+   "funcs": 500
+  },
+  {
+   "old": "main_005.c",
+   "new": "worldgen_1067850.c",
+   "theme": "worldgen",
+   "first_va": "0x1067850",
+   "last_va": "0x1071b40",
+   "funcs": 275
+  },
+  {
+   "old": "main_006.c",
+   "new": "core_1071b48.c",
+   "theme": "core",
+   "first_va": "0x1071b48",
+   "last_va": "0x1071b48",
+   "funcs": 1
+  },
+  {
+   "old": "main_007.c",
+   "new": "worldgen_1075fc4.c",
+   "theme": "worldgen",
+   "first_va": "0x1075fc4",
+   "last_va": "0x108e1cc",
+   "funcs": 500
+  },
+  {
+   "old": "main_008.c",
+   "new": "worldgen_108e1f8.c",
+   "theme": "worldgen",
+   "first_va": "0x108e1f8",
+   "last_va": "0x10a0694",
+   "funcs": 500
+  },
+  {
+   "old": "main_009.c",
+   "new": "world_10a06e0.c",
+   "theme": "world",
+   "first_va": "0x10a06e0",
+   "last_va": "0x10b6ce0",
+   "funcs": 500
+  },
+  {
+   "old": "main_010.c",
+   "new": "world_10b6ce8.c",
+   "theme": "world",
+   "first_va": "0x10b6ce8",
+   "last_va": "0x10ced84",
+   "funcs": 500
+  },
+  {
+   "old": "main_011.c",
+   "new": "core_10cee38.c",
+   "theme": "core",
+   "first_va": "0x10cee38",
+   "last_va": "0x10d78b4",
+   "funcs": 237
+  },
+  {
+   "old": "main_012.c",
+   "new": "core_10d79d0.c",
+   "theme": "core",
+   "first_va": "0x10d79d0",
+   "last_va": "0x10d79d0",
+   "funcs": 1
+  },
+  {
+   "old": "main_013.c",
+   "new": "worldgen_10e2404.c",
+   "theme": "worldgen",
+   "first_va": "0x10e2404",
+   "last_va": "0x110083c",
+   "funcs": 500
+  },
+  {
+   "old": "main_014.c",
+   "new": "worldgen_1102830.c",
+   "theme": "worldgen",
+   "first_va": "0x1102830",
+   "last_va": "0x1124d74",
+   "funcs": 500
+  },
+  {
+   "old": "main_015.c",
+   "new": "worldgen_1124d98.c",
+   "theme": "worldgen",
+   "first_va": "0x1124d98",
+   "last_va": "0x113b6ac",
+   "funcs": 500
+  },
+  {
+   "old": "main_016.c",
+   "new": "world_113b6d0.c",
+   "theme": "world",
+   "first_va": "0x113b6d0",
+   "last_va": "0x114f6e0",
+   "funcs": 500
+  },
+  {
+   "old": "main_017.c",
+   "new": "world_114f704.c",
+   "theme": "world",
+   "first_va": "0x114f704",
+   "last_va": "0x115e358",
+   "funcs": 500
+  },
+  {
+   "old": "main_018.c",
+   "new": "core_115e360.c",
+   "theme": "core",
+   "first_va": "0x115e360",
+   "last_va": "0x117401c",
+   "funcs": 500
+  },
+  {
+   "old": "main_019.c",
+   "new": "core_1174020.c",
+   "theme": "core",
+   "first_va": "0x1174020",
+   "last_va": "0x11851d0",
+   "funcs": 431
+  },
+  {
+   "old": "main_020.c",
+   "new": "core_11852a8.c",
+   "theme": "core",
+   "first_va": "0x11852a8",
+   "last_va": "0x11852a8",
+   "funcs": 1
+  },
+  {
+   "old": "main_021.c",
+   "new": "world_118778c.c",
+   "theme": "world",
+   "first_va": "0x118778c",
+   "last_va": "0x119fee0",
+   "funcs": 500
+  },
+  {
+   "old": "main_022.c",
+   "new": "world_119fef0.c",
+   "theme": "world",
+   "first_va": "0x119fef0",
+   "last_va": "0x11bb71c",
+   "funcs": 500
+  },
+  {
+   "old": "main_023.c",
+   "new": "world_11bb770.c",
+   "theme": "world",
+   "first_va": "0x11bb770",
+   "last_va": "0x11d9cd8",
+   "funcs": 500
+  },
+  {
+   "old": "main_024.c",
+   "new": "core_11d9ce8.c",
+   "theme": "core",
+   "first_va": "0x11d9ce8",
+   "last_va": "0x11e6ed0",
+   "funcs": 500
+  },
+  {
+   "old": "main_025.c",
+   "new": "worldgen_11e6eec.c",
+   "theme": "worldgen",
+   "first_va": "0x11e6eec",
+   "last_va": "0x11f90cc",
+   "funcs": 500
+  },
+  {
+   "old": "main_026.c",
+   "new": "worldgen_11f9140.c",
+   "theme": "worldgen",
+   "first_va": "0x11f9140",
+   "last_va": "0x120a728",
+   "funcs": 364
+  },
+  {
+   "old": "main_027.c",
+   "new": "core_120a730.c",
+   "theme": "core",
+   "first_va": "0x120a730",
+   "last_va": "0x120a730",
+   "funcs": 1
+  },
+  {
+   "old": "main_028.c",
+   "new": "world_121a75c.c",
+   "theme": "world",
+   "first_va": "0x121a75c",
+   "last_va": "0x1230d00",
+   "funcs": 500
+  },
+  {
+   "old": "main_029.c",
+   "new": "world_1230d04.c",
+   "theme": "world",
+   "first_va": "0x1230d04",
+   "last_va": "0x1247da0",
+   "funcs": 500
+  },
+  {
+   "old": "main_030.c",
+   "new": "world_1247df4.c",
+   "theme": "world",
+   "first_va": "0x1247df4",
+   "last_va": "0x125fc94",
+   "funcs": 500
+  },
+  {
+   "old": "main_031.c",
+   "new": "core_125fca4.c",
+   "theme": "core",
+   "first_va": "0x125fca4",
+   "last_va": "0x1268968",
+   "funcs": 267
+  },
+  {
+   "old": "main_032.c",
+   "new": "core_1268a9c.c",
+   "theme": "core",
+   "first_va": "0x1268a9c",
+   "last_va": "0x1268a9c",
+   "funcs": 1
+  },
+  {
+   "old": "main_033.c",
+   "new": "world_1286b60.c",
+   "theme": "world",
+   "first_va": "0x1286b60",
+   "last_va": "0x12a11c4",
+   "funcs": 500
+  },
+  {
+   "old": "main_034.c",
+   "new": "world_12a121c.c",
+   "theme": "world",
+   "first_va": "0x12a121c",
+   "last_va": "0x12b5df0",
+   "funcs": 500
+  },
+  {
+   "old": "main_035.c",
+   "new": "world_12b5eb0.c",
+   "theme": "world",
+   "first_va": "0x12b5eb0",
+   "last_va": "0x12cf890",
+   "funcs": 500
+  },
+  {
+   "old": "main_036.c",
+   "new": "core_12cf984.c",
+   "theme": "core",
+   "first_va": "0x12cf984",
+   "last_va": "0x12e606c",
+   "funcs": 500
+  },
+  {
+   "old": "main_037.c",
+   "new": "world_12e6240.c",
+   "theme": "world",
+   "first_va": "0x12e6240",
+   "last_va": "0x12fa08c",
+   "funcs": 500
+  },
+  {
+   "old": "main_038.c",
+   "new": "save_12fa090.c",
+   "theme": "save",
+   "first_va": "0x12fa090",
+   "last_va": "0x1302d48",
+   "funcs": 500
+  },
+  {
+   "old": "main_039.c",
+   "new": "world_1302d4c.c",
+   "theme": "world",
+   "first_va": "0x1302d4c",
+   "last_va": "0x131a04c",
+   "funcs": 500
+  },
+  {
+   "old": "main_040.c",
+   "new": "world_131a08c.c",
+   "theme": "world",
+   "first_va": "0x131a08c",
+   "last_va": "0x1333224",
+   "funcs": 500
+  },
+  {
+   "old": "main_041.c",
+   "new": "core_1333258.c",
+   "theme": "core",
+   "first_va": "0x1333258",
+   "last_va": "0x1333258",
+   "funcs": 1
+  },
+  {
+   "old": "main_042.c",
+   "new": "worldgen_133791c.c",
+   "theme": "worldgen",
+   "first_va": "0x133791c",
+   "last_va": "0x13501dc",
+   "funcs": 500
+  },
+  {
+   "old": "main_043.c",
+   "new": "worldgen_1350238.c",
+   "theme": "worldgen",
+   "first_va": "0x1350238",
+   "last_va": "0x136b338",
+   "funcs": 500
+  },
+  {
+   "old": "main_044.c",
+   "new": "world_136b340.c",
+   "theme": "world",
+   "first_va": "0x136b340",
+   "last_va": "0x137db98",
+   "funcs": 500
+  },
+  {
+   "old": "main_045.c",
+   "new": "world_137dd78.c",
+   "theme": "world",
+   "first_va": "0x137dd78",
+   "last_va": "0x1399814",
+   "funcs": 500
+  },
+  {
+   "old": "main_046.c",
+   "new": "worldgen_139987c.c",
+   "theme": "worldgen",
+   "first_va": "0x139987c",
+   "last_va": "0x13b8e88",
+   "funcs": 500
+  },
+  {
+   "old": "main_047.c",
+   "new": "world_13b8e90.c",
+   "theme": "world",
+   "first_va": "0x13b8e90",
+   "last_va": "0x13ce2fc",
+   "funcs": 500
+  },
+  {
+   "old": "main_048.c",
+   "new": "net_13ce374.c",
+   "theme": "net",
+   "first_va": "0x13ce374",
+   "last_va": "0x13d0e30",
+   "funcs": 155
+  },
+  {
+   "old": "main_049.c",
+   "new": "core_13d0f00.c",
+   "theme": "core",
+   "first_va": "0x13d0f00",
+   "last_va": "0x13d0f00",
+   "funcs": 1
+  },
+  {
+   "old": "main_050.c",
+   "new": "worldgen_13e4d6c.c",
+   "theme": "worldgen",
+   "first_va": "0x13e4d6c",
+   "last_va": "0x13f9934",
+   "funcs": 500
+  },
+  {
+   "old": "main_051.c",
+   "new": "core_13f993c.c",
+   "theme": "core",
+   "first_va": "0x13f993c",
+   "last_va": "0x1411acc",
+   "funcs": 337
+  },
+  {
+   "old": "main_052.c",
+   "new": "core_1411b00.c",
+   "theme": "core",
+   "first_va": "0x1411b00",
+   "last_va": "0x1411b00",
+   "funcs": 1
+  },
+  {
+   "old": "main_053.c",
+   "new": "worldgen_1414cf4.c",
+   "theme": "worldgen",
+   "first_va": "0x1414cf4",
+   "last_va": "0x142e210",
+   "funcs": 500
+  },
+  {
+   "old": "main_054.c",
+   "new": "world_142e234.c",
+   "theme": "world",
+   "first_va": "0x142e234",
+   "last_va": "0x144105c",
+   "funcs": 500
+  },
+  {
+   "old": "main_055.c",
+   "new": "ui_1441078.c",
+   "theme": "ui",
+   "first_va": "0x1441078",
+   "last_va": "0x145352c",
+   "funcs": 500
+  },
+  {
+   "old": "main_056.c",
+   "new": "ui_1453560.c",
+   "theme": "ui",
+   "first_va": "0x1453560",
+   "last_va": "0x146081c",
+   "funcs": 500
+  },
+  {
+   "old": "main_057.c",
+   "new": "ui_1460974.c",
+   "theme": "ui",
+   "first_va": "0x1460974",
+   "last_va": "0x147c484",
+   "funcs": 500
+  },
+  {
+   "old": "main_058.c",
+   "new": "ui_147c4a8.c",
+   "theme": "ui",
+   "first_va": "0x147c4a8",
+   "last_va": "0x14838fc",
+   "funcs": 86
+  },
+  {
+   "old": "main_059.c",
+   "new": "core_1483abc.c",
+   "theme": "core",
+   "first_va": "0x1483abc",
+   "last_va": "0x1483abc",
+   "funcs": 1
+  },
+  {
+   "old": "main_060.c",
+   "new": "ui_14c1adc.c",
+   "theme": "ui",
+   "first_va": "0x14c1adc",
+   "last_va": "0x14cf3bc",
+   "funcs": 500
+  },
+  {
+   "old": "main_061.c",
+   "new": "ui_14cf404.c",
+   "theme": "ui",
+   "first_va": "0x14cf404",
+   "last_va": "0x14e8338",
+   "funcs": 500
+  },
+  {
+   "old": "main_062.c",
+   "new": "render_14e83e4.c",
+   "theme": "render",
+   "first_va": "0x14e83e4",
+   "last_va": "0x1504fb4",
+   "funcs": 500
+  },
+  {
+   "old": "main_063.c",
+   "new": "worldgen_1505294.c",
+   "theme": "worldgen",
+   "first_va": "0x1505294",
+   "last_va": "0x1526584",
+   "funcs": 368
+  },
+  {
+   "old": "main_064.c",
+   "new": "world_15266ec.c",
+   "theme": "world",
+   "first_va": "0x15266ec",
+   "last_va": "0x154362c",
+   "funcs": 500
+  },
+  {
+   "old": "main_065.c",
+   "new": "ui_1543638.c",
+   "theme": "ui",
+   "first_va": "0x1543638",
+   "last_va": "0x155aba0",
+   "funcs": 500
+  },
+  {
+   "old": "main_066.c",
+   "new": "ui_155b040.c",
+   "theme": "ui",
+   "first_va": "0x155b040",
+   "last_va": "0x15739b0",
+   "funcs": 369
+  },
+  {
+   "old": "main_067.c",
+   "new": "world_1573ff8.c",
+   "theme": "world",
+   "first_va": "0x1573ff8",
+   "last_va": "0x1573ff8",
+   "funcs": 1
+  },
+  {
+   "old": "main_068.c",
+   "new": "ui_1576fd4.c",
+   "theme": "ui",
+   "first_va": "0x1576fd4",
+   "last_va": "0x1588ecc",
+   "funcs": 226
+  },
+  {
+   "old": "main_069.c",
+   "new": "world_1588ed8.c",
+   "theme": "world",
+   "first_va": "0x1588ed8",
+   "last_va": "0x1588ed8",
+   "funcs": 1
+  },
+  {
+   "old": "main_070.c",
+   "new": "world_158b834.c",
+   "theme": "world",
+   "first_va": "0x158b834",
+   "last_va": "0x15a794c",
+   "funcs": 500
+  },
+  {
+   "old": "main_071.c",
+   "new": "render_15a7aa8.c",
+   "theme": "render",
+   "first_va": "0x15a7aa8",
+   "last_va": "0x15c2be4",
+   "funcs": 500
+  },
+  {
+   "old": "main_072.c",
+   "new": "world_15c2bec.c",
+   "theme": "world",
+   "first_va": "0x15c2bec",
+   "last_va": "0x15ce2bc",
+   "funcs": 218
+  },
+  {
+   "old": "main_073.c",
+   "new": "core_15ce4c8.c",
+   "theme": "core",
+   "first_va": "0x15ce4c8",
+   "last_va": "0x15ce4c8",
+   "funcs": 1
+  },
+  {
+   "old": "main_074.c",
+   "new": "core_15d3060.c",
+   "theme": "core",
+   "first_va": "0x15d3060",
+   "last_va": "0x15d3060",
+   "funcs": 1
+  },
+  {
+   "old": "main_075.c",
+   "new": "core_15d3164.c",
+   "theme": "core",
+   "first_va": "0x15d3164",
+   "last_va": "0x15d3164",
+   "funcs": 1
+  },
+  {
+   "old": "main_076.c",
+   "new": "ui_15dcc4c.c",
+   "theme": "ui",
+   "first_va": "0x15dcc4c",
+   "last_va": "0x15f44d8",
+   "funcs": 239
+  },
+  {
+   "old": "main_077.c",
+   "new": "core_15f4620.c",
+   "theme": "core",
+   "first_va": "0x15f4620",
+   "last_va": "0x15f4620",
+   "funcs": 1
+  },
+  {
+   "old": "main_078.c",
+   "new": "ui_15fe100.c",
+   "theme": "ui",
+   "first_va": "0x15fe100",
+   "last_va": "0x1618aa4",
+   "funcs": 500
+  },
+  {
+   "old": "main_079.c",
+   "new": "ui_1618af8.c",
+   "theme": "ui",
+   "first_va": "0x1618af8",
+   "last_va": "0x1632828",
+   "funcs": 500
+  },
+  {
+   "old": "main_080.c",
+   "new": "ui_16329e8.c",
+   "theme": "ui",
+   "first_va": "0x16329e8",
+   "last_va": "0x165096c",
+   "funcs": 500
+  },
+  {
+   "old": "main_081.c",
+   "new": "ui_16509ac.c",
+   "theme": "ui",
+   "first_va": "0x16509ac",
+   "last_va": "0x1667430",
+   "funcs": 500
+  },
+  {
+   "old": "main_082.c",
+   "new": "ui_1667464.c",
+   "theme": "ui",
+   "first_va": "0x1667464",
+   "last_va": "0x1687ac0",
+   "funcs": 500
+  },
+  {
+   "old": "main_083.c",
+   "new": "ui_1687b00.c",
+   "theme": "ui",
+   "first_va": "0x1687b00",
+   "last_va": "0x169ff08",
+   "funcs": 500
+  },
+  {
+   "old": "main_084.c",
+   "new": "world_169ff68.c",
+   "theme": "world",
+   "first_va": "0x169ff68",
+   "last_va": "0x16bf474",
+   "funcs": 483
+  },
+  {
+   "old": "main_085.c",
+   "new": "render_16bfe6c.c",
+   "theme": "render",
+   "first_va": "0x16bfe6c",
+   "last_va": "0x16e00dc",
+   "funcs": 340
+  },
+  {
+   "old": "main_086.c",
+   "new": "render_16e0390.c",
+   "theme": "render",
+   "first_va": "0x16e0390",
+   "last_va": "0x16e94f8",
+   "funcs": 142
+  },
+  {
+   "old": "main_087.c",
+   "new": "world_16e97a8.c",
+   "theme": "world",
+   "first_va": "0x16e97a8",
+   "last_va": "0x16e97a8",
+   "funcs": 1
+  },
+  {
+   "old": "main_088.c",
+   "new": "world_16eefa0.c",
+   "theme": "world",
+   "first_va": "0x16eefa0",
+   "last_va": "0x170cfb0",
+   "funcs": 500
+  },
+  {
+   "old": "main_089.c",
+   "new": "world_170cfb8.c",
+   "theme": "world",
+   "first_va": "0x170cfb8",
+   "last_va": "0x172e900",
+   "funcs": 463
+  },
+  {
+   "old": "main_090.c",
+   "new": "render_172ef18.c",
+   "theme": "render",
+   "first_va": "0x172ef18",
+   "last_va": "0x1750594",
+   "funcs": 437
+  },
+  {
+   "old": "main_091.c",
+   "new": "world_1750678.c",
+   "theme": "world",
+   "first_va": "0x1750678",
+   "last_va": "0x1770f4c",
+   "funcs": 500
+  },
+  {
+   "old": "main_092.c",
+   "new": "core_1771230.c",
+   "theme": "core",
+   "first_va": "0x1771230",
+   "last_va": "0x1772764",
+   "funcs": 4
+  },
+  {
+   "old": "main_093.c",
+   "new": "core_17727fc.c",
+   "theme": "core",
+   "first_va": "0x17727fc",
+   "last_va": "0x17727fc",
+   "funcs": 1
+  },
+  {
+   "old": "main_094.c",
+   "new": "world_1775960.c",
+   "theme": "world",
+   "first_va": "0x1775960",
+   "last_va": "0x177e468",
+   "funcs": 110
+  },
+  {
+   "old": "main_095.c",
+   "new": "core_177ea98.c",
+   "theme": "core",
+   "first_va": "0x177ea98",
+   "last_va": "0x177ea98",
+   "funcs": 1
+  },
+  {
+   "old": "main_096.c",
+   "new": "ui_1790fc0.c",
+   "theme": "ui",
+   "first_va": "0x1790fc0",
+   "last_va": "0x179af8c",
+   "funcs": 125
+  },
+  {
+   "old": "main_097.c",
+   "new": "ui_179b0a4.c",
+   "theme": "ui",
+   "first_va": "0x179b0a4",
+   "last_va": "0x179b0a4",
+   "funcs": 1
+  },
+  {
+   "old": "main_098.c",
+   "new": "ui_17a48f4.c",
+   "theme": "ui",
+   "first_va": "0x17a48f4",
+   "last_va": "0x17c2048",
+   "funcs": 115
+  },
+  {
+   "old": "main_099.c",
+   "new": "core_17c29b8.c",
+   "theme": "core",
+   "first_va": "0x17c29b8",
+   "last_va": "0x17c37f8",
+   "funcs": 5
+  },
+  {
+   "old": "main_100.c",
+   "new": "core_17c3944.c",
+   "theme": "core",
+   "first_va": "0x17c3944",
+   "last_va": "0x17c3944",
+   "funcs": 1
+  },
+  {
+   "old": "main_101.c",
+   "new": "core_17ca648.c",
+   "theme": "core",
+   "first_va": "0x17ca648",
+   "last_va": "0x17d4110",
+   "funcs": 28
+  },
+  {
+   "old": "main_102.c",
+   "new": "core_17d4980.c",
+   "theme": "core",
+   "first_va": "0x17d4980",
+   "last_va": "0x17d4980",
+   "funcs": 1
+  },
+  {
+   "old": "main_103.c",
+   "new": "input_17d89c4.c",
+   "theme": "input",
+   "first_va": "0x17d89c4",
+   "last_va": "0x17f8cac",
+   "funcs": 500
+  },
+  {
+   "old": "main_104.c",
+   "new": "save_17f8d20.c",
+   "theme": "save",
+   "first_va": "0x17f8d20",
+   "last_va": "0x1816fb4",
+   "funcs": 360
+  },
+  {
+   "old": "main_105.c",
+   "new": "net_181727c.c",
+   "theme": "net",
+   "first_va": "0x181727c",
+   "last_va": "0x18344b4",
+   "funcs": 500
+  },
+  {
+   "old": "main_106.c",
+   "new": "render_1834910.c",
+   "theme": "render",
+   "first_va": "0x1834910",
+   "last_va": "0x184a728",
+   "funcs": 500
+  },
+  {
+   "old": "main_107.c",
+   "new": "net_184a73c.c",
+   "theme": "net",
+   "first_va": "0x184a73c",
+   "last_va": "0x18606d8",
+   "funcs": 500
+  },
+  {
+   "old": "main_108.c",
+   "new": "net_1860764.c",
+   "theme": "net",
+   "first_va": "0x1860764",
+   "last_va": "0x1876668",
+   "funcs": 500
+  },
+  {
+   "old": "main_109.c",
+   "new": "net_18766b4.c",
+   "theme": "net",
+   "first_va": "0x18766b4",
+   "last_va": "0x1889780",
+   "funcs": 500
+  },
+  {
+   "old": "main_110.c",
+   "new": "net_18897e4.c",
+   "theme": "net",
+   "first_va": "0x18897e4",
+   "last_va": "0x1899f98",
+   "funcs": 500
+  },
+  {
+   "old": "main_111.c",
+   "new": "net_189a0ac.c",
+   "theme": "net",
+   "first_va": "0x189a0ac",
+   "last_va": "0x18ba6f0",
+   "funcs": 500
+  },
+  {
+   "old": "main_112.c",
+   "new": "render_18ba718.c",
+   "theme": "render",
+   "first_va": "0x18ba718",
+   "last_va": "0x18cd9b0",
+   "funcs": 500
+  },
+  {
+   "old": "main_113.c",
+   "new": "render_18cdb90.c",
+   "theme": "render",
+   "first_va": "0x18cdb90",
+   "last_va": "0x18e2ed4",
+   "funcs": 500
+  },
+  {
+   "old": "main_114.c",
+   "new": "net_18e2ed8.c",
+   "theme": "net",
+   "first_va": "0x18e2ed8",
+   "last_va": "0x18f7e38",
+   "funcs": 500
+  },
+  {
+   "old": "main_115.c",
+   "new": "ui_18f7f44.c",
+   "theme": "ui",
+   "first_va": "0x18f7f44",
+   "last_va": "0x1907b70",
+   "funcs": 500
+  },
+  {
+   "old": "main_116.c",
+   "new": "net_1907b78.c",
+   "theme": "net",
+   "first_va": "0x1907b78",
+   "last_va": "0x19172a8",
+   "funcs": 500
+  },
+  {
+   "old": "main_117.c",
+   "new": "ui_19172c4.c",
+   "theme": "ui",
+   "first_va": "0x19172c4",
+   "last_va": "0x191b0e4",
+   "funcs": 53
+  },
+  {
+   "old": "main_118.c",
+   "new": "net_191b300.c",
+   "theme": "net",
+   "first_va": "0x191b300",
+   "last_va": "0x191b300",
+   "funcs": 1
+  },
+  {
+   "old": "main_119.c",
+   "new": "input_191d7e8.c",
+   "theme": "input",
+   "first_va": "0x191d7e8",
+   "last_va": "0x1938b54",
+   "funcs": 355
+  },
+  {
+   "old": "main_120.c",
+   "new": "core_1938e64.c",
+   "theme": "core",
+   "first_va": "0x1938e64",
+   "last_va": "0x1938e64",
+   "funcs": 1
+  },
+  {
+   "old": "main_121.c",
+   "new": "net_193ae70.c",
+   "theme": "net",
+   "first_va": "0x193ae70",
+   "last_va": "0x1957cb8",
+   "funcs": 500
+  },
+  {
+   "old": "main_122.c",
+   "new": "net_1957d7c.c",
+   "theme": "net",
+   "first_va": "0x1957d7c",
+   "last_va": "0x197a26c",
+   "funcs": 333
+  },
+  {
+   "old": "main_123.c",
+   "new": "net_197a3a8.c",
+   "theme": "net",
+   "first_va": "0x197a3a8",
+   "last_va": "0x199175c",
+   "funcs": 500
+  },
+  {
+   "old": "main_124.c",
+   "new": "save_1991798.c",
+   "theme": "save",
+   "first_va": "0x1991798",
+   "last_va": "0x1994ed8",
+   "funcs": 498
+  },
+  {
+   "old": "main_125.c",
+   "new": "core_1994ee8.c",
+   "theme": "core",
+   "first_va": "0x1994ee8",
+   "last_va": "0x1995348",
+   "funcs": 71
+  }
+ ]
+}

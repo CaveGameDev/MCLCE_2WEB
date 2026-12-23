@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include "pc_emu.h"
 
 #define BTN_A 0
@@ -60,11 +61,80 @@ static int s_prev_esc = 0;
 static int s_prev_lbtn = 0;
 static double s_plus_pulse_until = -1.0;
 
+// Inventory/GUI cursor mode: while a menu is open, mouse motion moves the
+// game's pointer directly (no stick snapping).
+static int s_ui_active = 0;
+static float s_ui_x = 640.0f, s_ui_y = 360.0f;
+
 // Touch-from-click state (menus, when the cursor is free).
 static int s_tap_down = 0;
 static int s_tap_x = 0, s_tap_y = 0;
 
-static int key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+// Test hook (MC_PCTEST_KEYS=<file>): read held keys from a text file instead
+// of the OS so automated tests can run without taking the foreground.
+#ifdef MC_DEV_BUILD
+static int s_test_mode = -1;
+#else
+static int s_test_mode = 0;
+#endif
+static char s_test_path[512];
+static char s_test_buf[1024];
+static void test_read_keys(void) {
+#ifdef MC_DEV_BUILD
+    if (s_test_mode < 0) {
+        const char *p = getenv("MC_PCTEST_KEYS");
+        s_test_mode = (p && *p) ? 1 : 0;
+        if (s_test_mode) { strncpy(s_test_path, p, sizeof(s_test_path) - 1); s_test_path[sizeof(s_test_path) - 1] = 0; }
+    }
+    if (!s_test_mode) return;
+    s_test_buf[0] = 0;
+    FILE *f = (fopen)(s_test_path, "rb");
+    if (f) { size_t n = (fread)(s_test_buf, 1, sizeof(s_test_buf) - 1, f); s_test_buf[n] = 0; (fclose)(f); }
+#endif
+}
+#ifdef MC_DEV_BUILD
+static int test_has(const char *tok) {
+    size_t tl = strlen(tok);
+    const char *p = s_test_buf;
+    while ((p = strstr(p, tok)) != NULL) {
+        int left = (p == s_test_buf) || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\r' || p[-1] == ';';
+        char r = p[tl];
+        int right = (r == 0 || r == ' ' || r == '\n' || r == '\r' || r == ';');
+        if (left && right) return 1;
+        p += tl;
+    }
+    return 0;
+}
+#endif
+static int key_down(int vk) {
+#ifdef MC_DEV_BUILD
+    if (s_test_mode == 1) {
+        switch (vk) {
+            case 'W': case 'A': case 'S': case 'D': case 'Q': case 'E': case 'C': case 'Z': case 'R': {
+                char t[2] = { (char)vk, 0 }; return test_has(t);
+            }
+            case VK_SPACE: return test_has("SPACE");
+            case VK_RETURN: return test_has("RETURN");
+            case VK_ESCAPE: return test_has("ESC");
+            case VK_UP: return test_has("UP");
+            case VK_DOWN: return test_has("DOWN");
+            case VK_LEFT: return test_has("LEFT");
+            case VK_RIGHT: return test_has("RIGHT");
+            case VK_SHIFT: return test_has("SHIFT");
+            case VK_LSHIFT: case VK_RSHIFT: return test_has("SHIFT");
+            case VK_BACK: return test_has("BACK");
+            case VK_TAB: return test_has("TAB");
+            case VK_F5: return test_has("F5");
+            case VK_PRIOR: return test_has("PGUP");
+            case VK_NEXT: return test_has("PGDN");
+            case VK_LBUTTON: return test_has("LMB");
+            case VK_RBUTTON: return test_has("RMB");
+            default: return 0;
+        }
+    }
+#endif
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 static int clamp_i(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 static void cursor_show(int show) {
@@ -86,8 +156,7 @@ static void cursor_client_xy(int *out_x, int *out_y) {
 static void capture_release(int send_pulse) {
     if (!s_captured) return;
     s_captured = 0;
-    ClipCursor(NULL);
-    cursor_show(1);
+    if (!s_test_mode) { ClipCursor(NULL); cursor_show(1); }
     s_look_pend_x = 0.0; s_look_pend_y = 0.0;
     s_look_t0 = -1.0; s_look_rx = 0.0; s_look_ry = 0.0;
     s_have_mouse = 0;
@@ -111,9 +180,11 @@ static void capture_enter(void) {
     ClientToScreen(h, &tl);
     ClientToScreen(h, &br);
     RECT cr = { tl.x, tl.y, br.x, br.y };
-    ClipCursor(&cr);
-    cursor_show(0);
-    pc_window_center_cursor();
+    if (!s_test_mode) {
+        ClipCursor(&cr);
+        cursor_show(0);
+        pc_window_center_cursor();
+    }
     int cx = 0, cy = 0;
     cursor_client_xy(&cx, &cy);
     s_prev_cx = cx; s_prev_cy = cy;
@@ -130,7 +201,8 @@ int pc_input_poll_raw(int32_t *raw) {
     // them drop to 0 and replays every queued step forever.
     raw[16] = (int32_t)s_hb_l;
     raw[17] = (int32_t)s_hb_r;
-    if (!pc_window_foreground()) {
+    test_read_keys();
+    if (!s_test_mode && !pc_window_foreground()) {
         if (s_captured) capture_release(0);
         s_have_mouse = 0;
         s_tap_down = 0;
@@ -166,11 +238,19 @@ int pc_input_poll_raw(int32_t *raw) {
     if (key_down('S')) raw[3] -= 32767;
     if (key_down('D')) raw[2] += 32767;                    // lx +
     if (key_down('A')) raw[2] -= 32767;
+#ifdef MC_DEV_BUILD
+    if (s_test_mode == 1) {
+        if (test_has("LSR")) raw[2] += 15000;
+        if (test_has("LSL")) raw[2] -= 15000;
+        if (test_has("LSU")) raw[3] += 15000;
+        if (test_has("LSD")) raw[3] -= 15000;
+    }
+#endif
     if (key_down(VK_UP)) ADD_BTN(BTN_UP);
     if (key_down(VK_DOWN)) ADD_BTN(BTN_DOWN);
     if (key_down(VK_LEFT)) ADD_BTN(BTN_LEFT);
     if (key_down(VK_RIGHT)) ADD_BTN(BTN_RIGHT);
-    if (key_down(VK_SPACE)) ADD_BTN(BTN_A);
+    if (key_down(VK_SPACE) || key_down(VK_RETURN)) ADD_BTN(BTN_A);
     if (key_down(VK_LSHIFT) || key_down(VK_RSHIFT)) ADD_BTN(BTN_RSTICK);
     if (key_down('Q') || key_down(VK_BACK)) ADD_BTN(BTN_B);
     if (key_down('E')) ADD_BTN(BTN_X);
@@ -195,26 +275,30 @@ int pc_input_poll_raw(int32_t *raw) {
     int vk_primary   = swap_btn ? VK_RBUTTON : VK_LBUTTON;
     int vk_secondary = swap_btn ? VK_LBUTTON : VK_RBUTTON;
 
-    // Mouse wheel (captured gameplay only): wheel up = next hotbar slot (R),
-    // wheel down = previous slot (L).  The OS already applies the wheel
+    // Mouse wheel (captured gameplay only): wheel down = next hotbar slot (R),
+    // wheel up = previous slot (L).  The OS already applies the wheel
     // direction setting to the delta we receive.
     LONG wheel_delta = InterlockedExchange(&s_wheel_accum, 0);
     if (s_captured) {
         s_wheel_acc += (int)wheel_delta;
-        while (s_wheel_acc >= 120) { s_hb_r++; s_wheel_acc -= 120; }
-        while (s_wheel_acc <= -120) { s_hb_l++; s_wheel_acc += 120; }
+        while (s_wheel_acc >= 120) { s_hb_l++; s_wheel_acc -= 120; }
+        while (s_wheel_acc <= -120) { s_hb_r++; s_wheel_acc += 120; }
     } else {
         s_wheel_acc = 0;
     }
 
     if (s_captured) {
-        // Mouse buttons: primary = ZR (attack/mine), secondary = ZL (use/place).
+        extern int mc_input_ui_open(void);
+        int ui = mc_input_ui_open();
+        // Gameplay: primary = ZR (break), secondary = ZL (place).
+        // Menu/inventory: primary = A (Take/Place, same as Space), secondary =
+        // ZR (That's This?).  Both follow the Windows button preference.
         uint32_t mb = 0;
-        if (key_down(vk_primary))   { mb |= 1u; ADD_BTN(BTN_ZR); }
-        if (key_down(vk_secondary)) { mb |= 2u; ADD_BTN(BTN_ZL); }
+        if (key_down(vk_primary))   { mb |= 1u; if (ui) ADD_BTN(BTN_A);   else ADD_BTN(BTN_ZR); }
+        if (key_down(vk_secondary)) { mb |= 2u; if (ui) ADD_BTN(BTN_ZR);  else ADD_BTN(BTN_ZL); }
         raw[15] = (int32_t)mb;
 
-        // Mouse look: accumulate pixel deltas from the recentred cursor.
+        // Read pixel deltas from the recentred cursor.
         int cx = 0, cy = 0;
         cursor_client_xy(&cx, &cy);
         if (!s_have_mouse) {
@@ -222,42 +306,72 @@ int pc_input_poll_raw(int32_t *raw) {
             s_prev_cx = cx; s_prev_cy = cy;
         }
         int dx = cx - s_prev_cx, dy = cy - s_prev_cy;
-        if (dx || dy) {
-            s_look_pend_x += dx;
-            s_look_pend_y += dy;
-        }
         int mx = cw / 2, my = ch / 2;
-        pc_window_center_cursor();
+        if (!s_test_mode) {
+            pc_window_center_cursor();
+        } else {
+            dx = 0; dy = 0;
+        }
         s_prev_cx = mx; s_prev_cy = my;
 
-        if (s_look_pend_x != 0.0 || s_look_pend_y != 0.0) {
-            s_look_rx = s_look_pend_x * 1260.0;
-            s_look_ry = -s_look_pend_y * 1260.0;
-            if (s_look_rx > 32767.0) s_look_rx = 32767.0; else if (s_look_rx < -32767.0) s_look_rx = -32767.0;
-            if (s_look_ry > 32767.0) s_look_ry = 32767.0; else if (s_look_ry < -32767.0) s_look_ry = -32767.0;
-            s_look_t0 = now;
+        if (ui) {
+            // Move the game's pointer directly with mouse motion (no stick, no
+            // snapping).  The virtual position starts at the game's pointer.
+            extern int mc_input_cursor_get(float *x, float *y);
+            extern void mc_input_cursor_set(float x, float y);
+            if (!s_ui_active) {
+                float gx = 640.0f, gy = 360.0f;
+                if (mc_input_cursor_get(&gx, &gy)) { s_ui_x = gx; s_ui_y = gy; }
+                else { s_ui_x = 640.0f; s_ui_y = 360.0f; }
+                s_ui_active = 1;
+            }
+            if (dx || dy) {
+                s_ui_x += (float)dx;
+                s_ui_y += (float)dy;
+                if (s_ui_x < 0.0f) s_ui_x = 0.0f; else if (s_ui_x > 1279.0f) s_ui_x = 1279.0f;
+                if (s_ui_y < 0.0f) s_ui_y = 0.0f; else if (s_ui_y > 719.0f) s_ui_y = 719.0f;
+                mc_input_cursor_set(s_ui_x, s_ui_y);
+            }
+            // Keep the camera still while the GUI is open.
             s_look_pend_x = 0.0; s_look_pend_y = 0.0;
+            s_look_t0 = -1.0; s_look_rx = 0.0; s_look_ry = 0.0;
+        } else {
+            s_ui_active = 0;
+            // Mouse look: accumulate pixel deltas from the recentred cursor.
+            if (dx || dy) {
+                s_look_pend_x += dx;
+                s_look_pend_y += dy;
+            }
+            if (s_look_pend_x != 0.0 || s_look_pend_y != 0.0) {
+                s_look_rx = s_look_pend_x * 1260.0;
+                s_look_ry = -s_look_pend_y * 1260.0;
+                if (s_look_rx > 32767.0) s_look_rx = 32767.0; else if (s_look_rx < -32767.0) s_look_rx = -32767.0;
+                if (s_look_ry > 32767.0) s_look_ry = 32767.0; else if (s_look_ry < -32767.0) s_look_ry = -32767.0;
+                s_look_t0 = now;
+                s_look_pend_x = 0.0; s_look_pend_y = 0.0;
+            }
+            int32_t rx = 0, ry = 0;
+            if (s_look_t0 >= 0.0 && now - s_look_t0 < 120.0) {
+                double f = (120.0 - (now - s_look_t0)) / 120.0;
+                rx += (int32_t)((s_look_rx / 32767.0) * f * 32767.0);
+                ry += (int32_t)((s_look_ry / 32767.0) * f * 32767.0);
+            }
+            raw[4] = clamp_i(rx, -32767, 32767);
+            raw[5] = clamp_i(ry, -32767, 32767);
         }
-        int32_t rx = 0, ry = 0;
-        if (s_look_t0 >= 0.0 && now - s_look_t0 < 120.0) {
-            double f = (120.0 - (now - s_look_t0)) / 120.0;
-            rx += (int32_t)((s_look_rx / 32767.0) * f * 32767.0);
-            ry += (int32_t)((s_look_ry / 32767.0) * f * 32767.0);
-        }
-        raw[4] = clamp_i(rx, -32767, 32767);
-        raw[5] = clamp_i(ry, -32767, 32767);
     } else {
-        // Pointer free: a left click sends a Switch touch tap at the cursor.
+        s_ui_active = 0;
+        // Pointer free: a left click sends a Switch touch press at the cursor.
+        // The touch point follows the cursor while the button is held, so
+        // press-move-release is a touch drag.
         int cx = 0, cy = 0;
         cursor_client_xy(&cx, &cy);
         int lbtn = key_down(vk_primary);
+        int tx = clamp_i(cx * 1280 / cw, 0, 1279);
+        int ty = clamp_i(cy * 720 / ch, 0, 719);
         if (lbtn) {
-            int tx = clamp_i(cx * 1280 / cw, 0, 1279);
-            int ty = clamp_i(cy * 720 / ch, 0, 719);
-            if (!s_tap_down) {
-                s_tap_down = 1;
-                s_tap_x = tx; s_tap_y = ty;
-            }
+            s_tap_down = 1;
+            s_tap_x = tx; s_tap_y = ty;
             raw[6] = 1;
             raw[7] = s_tap_x;
             raw[8] = s_tap_y;

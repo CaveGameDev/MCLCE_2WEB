@@ -71,14 +71,14 @@ void pc_audio_init(int sample_rate, int channels) {
     fmt.nAvgBytesPerSec = (DWORD)(s_rate * s_ch * 2);
     MMRESULT r = waveOutOpen(&s_wo, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
     if (r != MMSYSERR_NOERROR) {
-        fprintf(stderr, "[pc_audio] waveOutOpen failed (%u) sr=%d ch=%d\n", (unsigned)r, s_rate, s_ch);
+        PC_DBG_LOG("[pc_audio] waveOutOpen failed (%u) sr=%d ch=%d\n", (unsigned)r, s_rate, s_ch);
         return;
     }
     memset(s_hdr, 0, sizeof s_hdr);
     s_inited = 1;
     s_run = 1;
     if (pthread_create(&s_th, NULL, audio_thread, NULL) == 0) s_thread_up = 1;
-    fprintf(stderr, "[pc_audio] waveOut opened: %d Hz, %d ch\n", s_rate, s_ch);
+    PC_DBG_LOG("[pc_audio] waveOut opened: %d Hz, %d ch\n", s_rate, s_ch);
 }
 
 void pc_audio_state(int open_flag, int started_flag) {

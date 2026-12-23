@@ -1,6 +1,7 @@
 // Native PC Emscripten-runtime shim: Win32 window, ANGLE EGL/GLES3 context,
 // main-runtime-thread task queue, timing and main loop.
 #include <windows.h>
+#include <mmsystem.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,8 +145,12 @@ extern void pc_input_wheel_add(int delta);   /* pc_input.c */
 static LRESULT CALLBACK pc_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
+        g_quit = 1;
+        DestroyWindow(h);
+        return 0;
     case WM_DESTROY:
         g_quit = 1;
+        PostQuitMessage(0);
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -177,6 +182,9 @@ int pc_emu_init(const char *exe_dir) {
     (void)exe_dir;
     if (g_inited) return 1;
     g_main_tid = (LONG)GetCurrentThreadId();
+    // 1 ms Windows timer resolution: without it Sleep(1)/2 ms waits in the
+    // guest kernel timers round up to 15.6 ms, which slows world load down.
+    timeBeginPeriod(1);
     QueryPerformanceFrequency(&g_qpf);
     QueryPerformanceCounter(&g_qp0);
     g_qp_ok = 1;
@@ -201,7 +209,7 @@ int pc_emu_init(const char *exe_dir) {
     int wx = (sw - ww) / 2, wy = (sh - wh) / 2;
     g_hwnd = CreateWindowA("MCRecompPC", "Minecraft: Nintendo Switch Edition (PC)",
                            WS_OVERLAPPEDWINDOW, wx, wy, ww, wh, NULL, NULL, hInst, NULL);
-    if (!g_hwnd) { fprintf(stderr, "[pc] CreateWindow failed\n"); return 0; }
+    if (!g_hwnd) { PC_DBG_LOG("[pc] CreateWindow failed\n"); return 0; }
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     g_inited = 1;
@@ -209,6 +217,7 @@ int pc_emu_init(const char *exe_dir) {
 }
 
 void pc_emu_shutdown(void) {
+    timeEndPeriod(1);
     g_inited = 0;
 }
 
@@ -216,7 +225,7 @@ int pc_window_width(void) { RECT r; if (g_hwnd && GetClientRect(g_hwnd, &r)) ret
 int pc_window_height(void) { RECT r; if (g_hwnd && GetClientRect(g_hwnd, &r)) return r.bottom - r.top; return 720; }
 int pc_window_foreground(void) { return g_hwnd && GetForegroundWindow() == g_hwnd; }
 void *pc_window_handle(void) { return g_hwnd; }
-int pc_window_should_quit(void) { return g_quit; }
+int pc_window_should_quit(void) { return g_quit || g_exit; }
 
 void pc_window_set_cursor_hidden(int hidden) {
     g_cursor_hidden = hidden ? 1 : 0;
@@ -276,7 +285,7 @@ static void create_ctx_on_main(void *p) {
     g_egl.dpy = d; g_egl.surf = surf; g_egl.ctx = ctx;
     g_gl_ready = 1;
     *ok = 1;
-    fprintf(stderr, "[pc] EGL/ANGLE ES3 context: %s | %s | %s\n",
+    PC_DBG_LOG("[pc] EGL/ANGLE ES3 context: %s | %s | %s\n",
             (const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER),
             (const char *)glGetString(GL_VERSION));
 }
@@ -335,7 +344,7 @@ int emscripten_webgl_enable_extension(EMSCRIPTEN_WEBGL_CONTEXT_HANDLE ctx, const
     else if (strcmp(ext, "EXT_texture_filter_anisotropic") == 0) glname = "GL_EXT_texture_filter_anisotropic";
     ExtCheck ec; ec.want = ext; ec.glname = glname; ec.found = 0;
     pc_gl_submit_sync(ext_check_on_main, &ec);
-    if (!ec.found) fprintf(stderr, "[pc] GL extension not available: %s (%s)\n", ext, glname);
+    if (!ec.found) PC_DBG_LOG("[pc] GL extension not available: %s (%s)\n", ext, glname);
     return ec.found;
 }
 

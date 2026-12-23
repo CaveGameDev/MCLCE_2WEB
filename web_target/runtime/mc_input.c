@@ -241,6 +241,89 @@ uint64_t mc_input_shmem_ga(void) {
     return g_shmem_ga;
 }
 
+#include <stdio.h>
+// Debug: dump a guest memory range to a host file.
+void mc_debug_dump_guest(const char *path, uint32_t start, uint32_t size) {
+    LOG("[dbgdump] open %s\n", path);
+    FILE *f = (fopen)(path, "wb");
+    if (!f) { LOG("[dbgdump] open failed\n"); return; }
+    uint32_t off = 0;
+    while (off < size) {
+        uint32_t ga = start + off;
+        if (ga < 0x01000000u || ga >= 0x40000000u) break;
+        uint32_t n = size - off;
+        if (ga + n > 0x40000000u) n = 0x40000000u - ga;
+        if (n > 0x100000u) n = 0x100000u;
+        fwrite(g_cptr(ga), 1, n, f);
+        off += n;
+    }
+    fclose(f);
+    LOG("[dbgdump] %s 0x%x+0x%x\n", path, start, size);
+}
+
+// Inventory/GUI cursor position (screen-space floats in the UI object).  The
+// game stores the pointer transform here; writing it moves the pointer freely
+// without the controller stick's slot snapping.
+// The cursor node is a heap UI object (vtable 0x01f90158, type 2, name
+// "cursor" at +0x90).  Its heap address changes per run, so find it once by
+// scanning the guest heap for the vtable/type/name signature.
+static int cursor_valid(unsigned int o) {
+    if (!o) return 0;
+    const volatile uint32_t *vp = (const volatile uint32_t *)g_ptr(o);
+    if (*vp != 0x01f90158u) return 0;
+    const char *nm = (const char *)g_cptr(o + 0x90u);
+    return nm[0] == 'c' && nm[1] == 'u' && nm[2] == 'r' && nm[3] == 's' &&
+           nm[4] == 'o' && nm[5] == 'r' && nm[6] == 0;
+}
+
+static unsigned int cursor_obj(void) {
+    static unsigned int s_obj = 0;
+    if (cursor_valid(s_obj)) return s_obj;
+    s_obj = 0;
+    for (unsigned int ga = 0x05000000u; ga < 0x22000000u; ga += 4u) {
+        const volatile uint32_t *vp = (const volatile uint32_t *)g_ptr(ga);
+        if (*vp != 0x01f90158u) continue;
+        if (*(const volatile uint32_t *)g_ptr(ga + 0x20u) != 2u) continue;
+        if (cursor_valid(ga)) { s_obj = ga; break; }
+    }
+#ifdef MC_DEV_BUILD
+    if (s_obj) fprintf(stderr, "[uidbg] cursor obj=0x%08x\n", s_obj);
+#endif
+    return s_obj;
+}
+
+int mc_input_cursor_get(float *x, float *y) {
+    unsigned int o = cursor_obj();
+    if (!o) return 0;
+    const volatile float *px = (const volatile float *)g_ptr(o + 0x4cu);
+    const volatile float *py = (const volatile float *)g_ptr(o + 0x50u);
+    float vx = *px, vy = *py;
+    if (!(vx > -1000.0f && vx < 3000.0f && vy > -1000.0f && vy < 3000.0f)) return 0;
+    *x = vx; *y = vy;
+    return 1;
+}
+
+void mc_input_cursor_set(float x, float y) {
+    unsigned int o = cursor_obj();
+    if (!o) return;
+    volatile float *sx = (volatile float *)g_ptr(o + 0x4cu);
+    volatile float *sy = (volatile float *)g_ptr(o + 0x50u);
+    volatile float *lx = (volatile float *)g_ptr(o + 0x34u);
+    volatile float *ly = (volatile float *)g_ptr(o + 0x38u);
+    float ox = *lx - *sx, oy = *ly - *sy;
+    if (!(ox > -2000.0f && ox < 2000.0f && oy > -2000.0f && oy < 2000.0f)) { ox = 0.0f; oy = 0.0f; }
+    *sx = x; *sy = y;
+    *lx = x + ox; *ly = y + oy;
+}
+
+// 1 when the game shows a menu/inventory GUI, 0 during gameplay.  This is
+// the game's screen-open flag in the main module's data area (checked against
+// pause menu and inventory dumps).
+int mc_input_ui_open(void) {
+    const volatile uint8_t *p = (const volatile uint8_t *)g_cptr(0x0265b048u);
+    return (*p & 1u) ? 1 : 0;
+}
+
 // Current hotbar slot (0..8) derived from the queued L/R cycle steps.
 int mc_input_hotbar_slot(void) {
     uint32_t r = __atomic_load_n(&g_hb_done_r, __ATOMIC_RELAXED);
@@ -297,6 +380,9 @@ void mc_input_poll(void) {
             int32_t dl = (int32_t)(nl - g_hb_done_l), dr = (int32_t)(nr - g_hb_done_r);
             if (dl < 0 || dl > 64) g_hb_done_l = nl;
             if (dr < 0 || dr > 64) g_hb_done_r = nr;
+            static uint32_t dbg_nl = 0, dbg_nr = 0;
+            if (nl != dbg_nl) { dbg_nl = nl; LOG("[hbdbg] seqL=%u doneL=%u\n", nl, g_hb_done_l); }
+            if (nr != dbg_nr) { dbg_nr = nr; LOG("[hbdbg] seqR=%u doneR=%u\n", nr, g_hb_done_r); }
             g_state.hb_seq_l = nl;
             g_state.hb_seq_r = nr;
         }
@@ -387,11 +473,12 @@ static uint64_t mc_buttons_with_stick_dirs(void) {
 // auto-repeats while the shoulder is held, so a long hold scrolled the whole
 // bar (and a queued burst of holds looped it).  Between steps the button stays
 // released so the next step is a clean press edge.
-#define MC_HB_RELEASE_NS 120000000ull   // 120 ms released before the next step
+#define MC_HB_PRESS_NS   30000000ull    // 30 ms held: the game sees it on a full frame
+#define MC_HB_RELEASE_NS 32000000ull    // 32 ms released: the game sees the release on a full frame
 static uint64_t mc_hotbar_poll(void) {
     uint64_t now = wiiu_time_ns();
     if (g_hb_phase == 1) {
-        // The press was reported on the previous sample: release it now.
+        if (now && g_hb_t0 && (now - g_hb_t0) < MC_HB_PRESS_NS) return g_hb_bit;
         g_hb_phase = 2; g_hb_t0 = now; g_hb_bit = 0ull;
         return 0ull;
     }
@@ -403,6 +490,7 @@ static uint64_t mc_hotbar_poll(void) {
         g_hb_done_r++;
         g_hb_bit = 1ull << MC_BTN_R;
         g_hb_phase = 1; g_hb_t0 = now;
+        LOG("[hbdbg] press R done=%u t=%llu\n", g_hb_done_r, (unsigned long long)now);
         return g_hb_bit;
     }
     if (g_state.hb_seq_l != g_hb_done_l) {

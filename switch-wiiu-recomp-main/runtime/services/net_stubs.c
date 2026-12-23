@@ -509,6 +509,47 @@ static void nsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
 
 static uint32_t g_dns_calls;
 
+// NEX game-server hostnames (g<id>-...s.n.srv.nintendo.net) map to the local
+// NEX server emulator.  MC_NEX_IP overrides the target (default 127.0.0.1).
+static int dns_nex_map(const char *name, uint8_t ip[4]) {
+    if (!name) return 0;
+    if (!strstr(name, ".s.n.srv.nintendo.net") && !strstr(name, "g28c77600")) return 0;
+    ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1;
+    const char *e = getenv("MC_NEX_IP");
+    if (e && *e) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (sscanf(e, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+            a < 256 && b < 256 && c < 256 && d < 256) {
+            ip[0] = (uint8_t)a; ip[1] = (uint8_t)b; ip[2] = (uint8_t)c; ip[3] = (uint8_t)d;
+        }
+    }
+    return 1;
+}
+
+// Serialize one AF_INET/SOCK_STREAM addrinfo in the sfdnsres format
+// (network byte order, magic 0xBEEFCAFE, sentinel zero word).
+static int dns_write_addrinfo(uint64_t addr, size_t cap, const uint8_t ip[4], int socktype) {
+    if (!addr || cap < 48) return 0;
+    uint8_t *p = (uint8_t *)g_ptr(addr);
+    memset(p, 0, cap);
+    size_t o = 0;
+#define WB32(v) do { uint32_t _v = (uint32_t)(v); p[o++] = (uint8_t)(_v >> 24); p[o++] = (uint8_t)(_v >> 16); p[o++] = (uint8_t)(_v >> 8); p[o++] = (uint8_t)_v; } while (0)
+    WB32(0xBEEFCAFEu);
+    WB32(0u);                  // ai_flags
+    WB32(2u);                  // ai_family AF_INET
+    WB32((uint32_t)socktype);  // ai_socktype
+    WB32(socktype == 1 ? 6u : 17u); // ai_protocol
+    WB32(16u);                 // ai_addrlen
+    // Horizon double-swaps sin_port/sin_addr on both sides, so the serialized
+    // address stores the IPv4 bytes reversed.
+    const uint8_t sa[16] = { 16, 2, 0, 0, ip[3], ip[2], ip[1], ip[0], 0,0,0,0,0,0,0,0 };
+    memcpy(p + o, sa, 16); o += 16;
+    p[o++] = 0;                // ai_canonname ""
+    WB32(0u);                  // sentinel
+#undef WB32
+    return (int)o;
+}
+
 static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
 {
     (void)s;
@@ -538,16 +579,40 @@ static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
         ipc_buf_read_cstr(req, 0, node, sizeof node);
         ipc_buf_read_cstr(req, 1, service, sizeof service);
         uint32_t use_nsd = ipc_in_u32(req, 0);
+        uint8_t nex_ip[4];
+        int mapped = dns_nex_map(node, nex_ip);
         if (g_dns_calls < 64u) {
             g_dns_calls++;
-            LOG("[dns] GetAddrInfo node='%s' service='%s' nsd=%u -> not found\n",
-                node, service, use_nsd);
+            LOG("[dns] GetAddrInfo node='%s' service='%s' nsd=%u -> %s\n",
+                node, service, use_nsd, mapped ? "local NEX" : "not found");
         }
         HleIpcBuf *o = ipc_out_buf(req, 0);
-        if (o && o->addr && o->size) memset(g_ptr(o->addr), 0, 4u);
-        ipc_out_u32(resp, 0, DNS_ERRNO_ENETUNREACH);
-        ipc_out_i32(resp, 4, DNS_EAI_NONAME);
-        ipc_out_u32(resp, 8, 0u);
+        if (mapped) {
+            if (o && o->addr && o->size) {
+                size_t cap = (size_t)(o->size > 0x1000u ? 0x1000u : o->size);
+                // TCP for the WebSocket transport; the game also asks for UDP
+                // on some paths, so include a UDP entry after the TCP one.
+                uint8_t *p = (uint8_t *)g_ptr(o->addr);
+                memset(p, 0, cap);
+                int n = dns_write_addrinfo(o->addr, cap, nex_ip, 1);
+                if (n > 0 && (size_t)n + 44u < cap) {
+                    int n2 = dns_write_addrinfo(o->addr + (uint64_t)n, cap - (size_t)n, nex_ip, 2);
+                    if (n2 > 0) n += n2;
+                }
+                if (g_dns_calls <= 64u) {
+                    LOG("[dns] map '%s' -> %u.%u.%u.%u serialized=%d outcap=%u\n",
+                        node, nex_ip[0], nex_ip[1], nex_ip[2], nex_ip[3], n, (unsigned)cap);
+                }
+                ipc_out_u32(resp, 8, (uint32_t)n);
+            }
+            ipc_out_u32(resp, 0, 0u);
+            ipc_out_i32(resp, 4, 0);
+        } else {
+            if (o && o->addr && o->size) memset(g_ptr(o->addr), 0, 4u);
+            ipc_out_u32(resp, 0, DNS_ERRNO_ENETUNREACH);
+            ipc_out_i32(resp, 4, DNS_EAI_NONAME);
+            ipc_out_u32(resp, 8, 0u);
+        }
         break;
     }
     case 7: { // GetNameInfoRequest

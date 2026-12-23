@@ -148,9 +148,15 @@ static uint32_t ip_any_le(void) { return 0u; }
 
 static uint32_t shm_self_ip_le(void) {
     uint32_t v = le_ld32(g_shm + MC_NET_OFF_SELF_IP);
+#if defined(MC_PC_TARGET)
+    // PC native packet layer publishes the real LAN IPv4 here.
+    if (v == 0u) return ip_default_le();
+    return v;
+#else
     // Accept only 169.254.x.y (link-local) from the bridge; otherwise default.
     if ((v & 0xFFFFu) != 0xFEA9u) return ip_default_le();
     return v;
+#endif
 }
 
 // ============================================================================
@@ -846,6 +852,18 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
 // nn::ldn (ldn:u) state machine
 // ============================================================================
 typedef struct {
+    uint32_t node;
+    uint32_t channel;
+    uint8_t  nid[0x20];
+    uint8_t  sp[0x20];
+    uint8_t  adv[0x180];
+    uint32_t adv_len;
+    uint8_t  ip[4];
+    uint8_t  mac[6];
+    uint8_t  name[0x20];
+} LdnHost;
+
+typedef struct {
     uint32_t state;
     uint32_t disconnect_reason;
     uint8_t  network_id[0x20];
@@ -872,6 +890,8 @@ typedef struct {
     uint8_t  host_ip[4];
     uint8_t  host_mac[6];
     uint8_t  host_name[0x20];
+    LdnHost  hosts[MC_NET_HOST_MAX];
+    int      nhosts;
     uint32_t rng;
 } LdnState;
 
@@ -906,24 +926,83 @@ static void ldn_publish_locked(void) {
     shm_st_rel(MC_NET_OFF_LDN_SEQ, shm_ld_rlx(MC_NET_OFF_LDN_SEQ) + 1u);
 }
 
+static void ldn_copy_host_legacy(const LdnHost *h) {
+    if (!h) { g_ldn.have_host = 0; return; }
+    g_ldn.have_host = 1;
+    g_ldn.host_node = h->node;
+    memcpy(g_ldn.host_nid, h->nid, 0x20);
+    memcpy(g_ldn.host_sp, h->sp, 0x20);
+    memcpy(g_ldn.host_adv, h->adv, 0x180);
+    g_ldn.host_adv_len = h->adv_len > 0x180u ? 0x180u : h->adv_len;
+    g_ldn.host_channel = h->channel;
+    memcpy(g_ldn.host_ip, h->ip, 4);
+    memcpy(g_ldn.host_mac, h->mac, 6);
+    memcpy(g_ldn.host_name, h->name, 0x20);
+}
+
 static void ldn_refresh_host_locked(void) {
+    static const uint8_t defmac[6] = {0x02, 0x4C, 0x47, 0x50, 0x00, 0x01};
     uint32_t flags = le_ld32(g_shm + MC_NET_OFF_ROOM_FLAGS);
     uint32_t hid = le_ld32(g_shm + MC_NET_OFF_HOST_NODE);
-    if ((flags & MC_NET_ROOM_HOST_INFO) && hid != 0u) {
-        g_ldn.have_host = 1;
-        g_ldn.host_node = hid;
-        memcpy(g_ldn.host_nid, g_shm + MC_NET_OFF_HOST_NID, 0x20);
-        memcpy(g_ldn.host_sp, g_shm + MC_NET_OFF_HOST_SP, 0x20);
-        memcpy(g_ldn.host_adv, g_shm + MC_NET_OFF_HOST_ADV, 0x180);
+    uint32_t hc = le_ld32(g_shm + MC_NET_OFF_HOST_COUNT);
+    if (hc > MC_NET_HOST_MAX) hc = MC_NET_HOST_MAX;
+    int n = 0;
+    for (uint32_t i = 0; i < hc; i++) {
+        const uint8_t *he = g_shm + MC_NET_OFF_HOSTS + (uint64_t)i * MC_NET_HOST_STRIDE;
+        uint32_t node = le_ld32(he + MC_NET_HOST_OFF_NODE);
+        if (!node) continue;
+        LdnHost *h = &g_ldn.hosts[n];
+        memset(h, 0, sizeof *h);
+        h->node = node;
+        h->channel = le_ld32(he + MC_NET_HOST_OFF_CHAN);
+        uint32_t al = le_ld32(he + MC_NET_HOST_OFF_ADV_LEN);
+        if (al > 0x180u) al = 0x180u;
+        h->adv_len = al;
+        memcpy(h->ip, he + MC_NET_HOST_OFF_IP, 4);
+        if (h->ip[0] == 0 && h->ip[1] == 0 && h->ip[2] == 0 && h->ip[3] == 0) {
+            h->ip[0] = 169; h->ip[1] = 254; h->ip[2] = 1; h->ip[3] = 1;
+        }
+        memcpy(h->mac, he + MC_NET_HOST_OFF_MAC, 6);
+        if (h->mac[0] == 0 && h->mac[1] == 0 && h->mac[2] == 0 && h->mac[3] == 0 && h->mac[4] == 0 && h->mac[5] == 0) {
+            memcpy(h->mac, defmac, 6);
+        }
+        memcpy(h->name, he + MC_NET_HOST_OFF_NAME, 0x20);
+        memcpy(h->nid, he + MC_NET_HOST_OFF_NID, 0x20);
+        memcpy(h->sp, he + MC_NET_HOST_OFF_SP, 0x20);
+        memcpy(h->adv, he + MC_NET_HOST_OFF_ADV, 0x180);
+        n++;
+    }
+    if (n == 0 && (flags & MC_NET_ROOM_HOST_INFO) && hid != 0u) {
+        // Older bridges only publish the single legacy host fields.
+        LdnHost *h = &g_ldn.hosts[0];
+        memset(h, 0, sizeof *h);
+        h->node = hid;
+        h->channel = le_ld32(g_shm + MC_NET_OFF_HOST_CHAN);
         uint32_t al = le_ld32(g_shm + MC_NET_OFF_HOST_ADV_LEN);
         if (al > 0x180u) al = 0x180u;
-        g_ldn.host_adv_len = al;
-        g_ldn.host_channel = le_ld32(g_shm + MC_NET_OFF_HOST_CHAN);
-        memcpy(g_ldn.host_ip, g_shm + MC_NET_OFF_HOST_IP, 4);
-        memcpy(g_ldn.host_mac, g_shm + MC_NET_OFF_HOST_MAC, 6);
-        memcpy(g_ldn.host_name, g_shm + MC_NET_OFF_HOST_NAME, 0x20);
-    } else {
+        h->adv_len = al;
+        memcpy(h->nid, g_shm + MC_NET_OFF_HOST_NID, 0x20);
+        memcpy(h->sp, g_shm + MC_NET_OFF_HOST_SP, 0x20);
+        memcpy(h->adv, g_shm + MC_NET_OFF_HOST_ADV, 0x180);
+        memcpy(h->ip, g_shm + MC_NET_OFF_HOST_IP, 4);
+        if (h->ip[0] == 0 && h->ip[1] == 0 && h->ip[2] == 0 && h->ip[3] == 0) {
+            h->ip[0] = 169; h->ip[1] = 254; h->ip[2] = 1; h->ip[3] = 1;
+        }
+        memcpy(h->mac, g_shm + MC_NET_OFF_HOST_MAC, 6);
+        if (h->mac[0] == 0 && h->mac[1] == 0 && h->mac[2] == 0 && h->mac[3] == 0 && h->mac[4] == 0 && h->mac[5] == 0) {
+            memcpy(h->mac, defmac, 6);
+        }
+        memcpy(h->name, g_shm + MC_NET_OFF_HOST_NAME, 0x20);
+        n = 1;
+    }
+    g_ldn.nhosts = n;
+    if (g_ldn.state == MC_LDN_STATE_CONNECTED && g_ldn.have_host) {
+        for (int i = 0; i < n; i++) {
+            if (g_ldn.hosts[i].node == g_ldn.host_node) { ldn_copy_host_legacy(&g_ldn.hosts[i]); return; }
+        }
         g_ldn.have_host = 0;
+    } else {
+        ldn_copy_host_legacy(n ? &g_ldn.hosts[0] : NULL);
     }
 }
 
@@ -942,40 +1021,24 @@ static void ldn_write_node(uint8_t *dst, uint32_t ip_le, const uint8_t mac[6],
     le_st16(dst + 0x2E, (uint16_t)g_ldn.local_comm_version);
 }
 
-// Fill a 0x480-byte nn::ldn::NetworkInfo.  for_scan: the room host's network
-// as advertised (used by Scan); otherwise our own (host) or the host we joined.
-// Returns 1 when info was produced, 0 when there is no network to describe.
-static int ldn_fill_network_info(uint8_t *o, int for_scan) {
+// Fill a 0x480-byte nn::ldn::NetworkInfo for one network.  h != NULL: an
+// advertised host network (node 0 = that host).  h == NULL: our own created
+// access point.  Returns 1 when info was produced.
+static int ldn_fill_host_info(uint8_t *o, const LdnHost *h, int include_self) {
     static const uint8_t defmac[6] = {0x02, 0x4C, 0x47, 0x50, 0x00, 0x01};
     uint8_t nid[0x20], sp[0x20], adv[0x180], name[0x20], mac[6], hip[4];
     uint32_t adv_len, chan;
-    int use_host;
-    int include_self;
-
-    ldn_refresh_host_locked();
-    if (g_ldn.state == MC_LDN_STATE_AP_CREATED) {
-        // We are the access point; scanning does not report our own network.
-        if (for_scan) return 0;
-        use_host = 0;
-        include_self = 0;
-    } else if (g_ldn.state == MC_LDN_STATE_CONNECTED || for_scan) {
-        if (!g_ldn.have_host) return 0;
-        use_host = 1;
-        include_self = (g_ldn.state == MC_LDN_STATE_CONNECTED);
-    } else {
-        // Station/AP states without a created/joined network: no info.
-        return 0;
-    }
+    int use_host = h != NULL;
 
     if (use_host) {
-        memcpy(nid, g_ldn.host_nid, 0x20);
-        memcpy(sp, g_ldn.host_sp, 0x20);
-        adv_len = g_ldn.host_adv_len; if (adv_len > 0x180u) adv_len = 0x180u;
-        memcpy(adv, g_ldn.host_adv, 0x180);
-        chan = g_ldn.host_channel;
-        memcpy(name, g_ldn.host_name, 0x20);
-        memcpy(mac, g_ldn.host_mac, 6);
-        memcpy(hip, g_ldn.host_ip, 4);
+        memcpy(nid, h->nid, 0x20);
+        memcpy(sp, h->sp, 0x20);
+        adv_len = h->adv_len; if (adv_len > 0x180u) adv_len = 0x180u;
+        memcpy(adv, h->adv, 0x180);
+        chan = h->channel;
+        memcpy(name, h->name, 0x20);
+        memcpy(mac, h->mac, 6);
+        memcpy(hip, h->ip, 4);
         if (hip[0] == 0 && hip[1] == 0 && hip[2] == 0 && hip[3] == 0) {
             hip[0] = 169; hip[1] = 254; hip[2] = 1; hip[3] = 1;
         }
@@ -1062,6 +1125,37 @@ static int ldn_fill_network_info(uint8_t *o, int for_scan) {
     return 1;
 }
 
+// Fill NetworkInfo for our own created network or the host we connected to.
+// Returns 1 when info was produced, 0 when there is no network to describe.
+static int ldn_fill_network_info(uint8_t *o, int for_scan) {
+    ldn_refresh_host_locked();
+    if (for_scan) return 0;  // Scan uses ldn_fill_host_info per host entry
+    if (g_ldn.state == MC_LDN_STATE_AP_CREATED) {
+        return ldn_fill_host_info(o, NULL, 0);
+    }
+    if (g_ldn.state == MC_LDN_STATE_CONNECTED && g_ldn.have_host) {
+        for (int i = 0; i < g_ldn.nhosts; i++) {
+            if (g_ldn.hosts[i].node == g_ldn.host_node) {
+                return ldn_fill_host_info(o, &g_ldn.hosts[i], 1);
+            }
+        }
+        // No host table entry (legacy bridge): describe the mirrored fields.
+        LdnHost tmp;
+        memset(&tmp, 0, sizeof tmp);
+        tmp.node = g_ldn.host_node;
+        tmp.channel = g_ldn.host_channel;
+        tmp.adv_len = g_ldn.host_adv_len;
+        memcpy(tmp.nid, g_ldn.host_nid, 0x20);
+        memcpy(tmp.sp, g_ldn.host_sp, 0x20);
+        memcpy(tmp.adv, g_ldn.host_adv, 0x180);
+        memcpy(tmp.ip, g_ldn.host_ip, 4);
+        memcpy(tmp.mac, g_ldn.host_mac, 6);
+        memcpy(tmp.name, g_ldn.host_name, 0x20);
+        return ldn_fill_host_info(o, &tmp, 1);
+    }
+    return 0;
+}
+
 static void ldn_new_network(uint8_t sec_out[0x20], uint8_t nid_out[0x20]) {
     // ServerRandom (0x10) + SessionId (0x10); NetworkId = IntentId + SessionId.
     for (int i = 0; i < 4; i++) {
@@ -1088,6 +1182,13 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     net_pump_rx_locked();
     g_stats.ldn_calls++;
     const uint32_t cmd = req->cmd;
+    {
+        static uint8_t ldn_seen[512];
+        if (cmd < 512u && ldn_seen[cmd] < 3u) {
+            ldn_seen[cmd]++;
+            LOG("[mc_net] ldn cmd %u state=%u\n", cmd, (unsigned)g_ldn.state);
+        }
+    }
 
     switch (cmd) {
     case 0: { // GetState
@@ -1181,12 +1282,17 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
         uint32_t maxn = buf ? (uint32_t)(bsz / 0x480u) : 0u;
         if (maxn > 0x18u) maxn = 0x18u;
         uint16_t total = 0;
-        uint8_t ni[0x480];
-        if (maxn >= 1u && ldn_fill_network_info(ni, 1)) {
-            memcpy(buf, ni, 0x480);
-            total = 1;
+        ldn_refresh_host_locked();
+        uint32_t self_node = le_ld32(g_shm + MC_NET_OFF_SELF_NODE);
+        if (maxn >= 1u) {
+            for (int i = 0; i < g_ldn.nhosts && total < maxn; i++) {
+                const LdnHost *h = &g_ldn.hosts[i];
+                if (h->node == self_node) continue; // never report our own network
+                if (ldn_fill_host_info(buf + (uint64_t)total * 0x480u, h, 0)) total++;
+            }
         }
         ipc_out_u16(resp, 0u, total);
+        LOG("[mc_net] ldn Scan -> %u networks (hosts=%d)\n", (unsigned)total, g_ldn.nhosts);
         break;
     }
     case 104:  // SetWirelessControllerPolicy
@@ -1208,14 +1314,14 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
         ldn_state_transition_locked(MC_LDN_STATE_INIT, 0, 0);
         break;
     }
-    case 202: { // CreateNetwork(SecurityConfig, UserConfig, NetworkConfig)
+    case 202: { // CreateNetwork(SecurityConfig, UserConfig, u32 pad, NetworkConfig)
         if (g_ldn.state != MC_LDN_STATE_AP) { resp->result = LDN_RES_INVALID_STATE; break; }
-        if (req->data_size < 0x44 + 0x30 + 0x20) { resp->result = LDN_RES_INVALID_CONFIG; break; }
-        uint8_t ncm = ipc_in_u8(req, 0x74u + 0x12u);
+        if (req->data_size < 0x44 + 0x30 + 4 + 0x20) { resp->result = LDN_RES_INVALID_CONFIG; break; }
+        uint8_t ncm = ipc_in_u8(req, 0x78u + 0x12u);
         if (ncm < 1 || ncm > 8) { resp->result = LDN_RES_INVALID_CONFIG; break; }
         memcpy(g_ldn.user_config, req->data + 0x44, 0x20);
         g_ldn.user_config[0x20] = 0;
-        memcpy(g_ldn.network_config, req->data + 0x74, 0x20);
+        memcpy(g_ldn.network_config, req->data + 0x78, 0x20);
         g_ldn.channel = le_ld16(g_ldn.network_config + 0x10);
         g_ldn.node_count_max = ncm;
         g_ldn.local_comm_version = le_ld16(g_ldn.network_config + 0x14);
@@ -1225,21 +1331,23 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
             g_ldn.channel, g_ldn.node_count_max);
         break;
     }
-    case 203: { // CreateNetworkPrivate(SecurityConfig, SecurityParameter, UserConfig, NetworkConfig, AddressEntry[])
+    case 203: { // CreateNetworkPrivate(SecurityConfig, SecurityParameter, UserConfig, u32 pad, NetworkConfig, AddressEntry[])
         if (g_ldn.state != MC_LDN_STATE_AP) { resp->result = LDN_RES_INVALID_STATE; break; }
-        if (req->data_size < 0x44 + 0x20 + 0x30 + 0x20) { resp->result = LDN_RES_INVALID_CONFIG; break; }
-        uint8_t ncm = ipc_in_u8(req, 0x94u + 0x12u);
+        if (req->data_size < 0x44 + 0x20 + 0x30 + 4 + 0x20) { resp->result = LDN_RES_INVALID_CONFIG; break; }
+        uint8_t ncm = ipc_in_u8(req, 0x98u + 0x12u);
         if (ncm < 1 || ncm > 8) { resp->result = LDN_RES_INVALID_CONFIG; break; }
         memcpy(g_ldn.security_parameter, req->data + 0x44, 0x20);
         memcpy(g_ldn.user_config, req->data + 0x64, 0x20);
         g_ldn.user_config[0x20] = 0;
-        memcpy(g_ldn.network_config, req->data + 0x94, 0x20);
+        memcpy(g_ldn.network_config, req->data + 0x98, 0x20);
         g_ldn.channel = le_ld16(g_ldn.network_config + 0x10);
         g_ldn.node_count_max = ncm;
         g_ldn.local_comm_version = le_ld16(g_ldn.network_config + 0x14);
         memcpy(g_ldn.network_id, g_ldn.network_config, 0x10);
         memcpy(g_ldn.network_id + 0x10, g_ldn.security_parameter + 0x10, 0x10);
         ldn_state_transition_locked(MC_LDN_STATE_AP_CREATED, 0, 1);
+        LOG("[mc_net] ldn CreateNetworkPrivate channel=%u nodes_max=%u -> AccessPointCreated\n",
+            g_ldn.channel, g_ldn.node_count_max);
         break;
     }
     case 204: { // DestroyNetwork
@@ -1301,7 +1409,27 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     case 303: { // ConnectPrivate(SecurityConfig, SecurityParameter, UserConfig, version, option, NetworkConfig)
         if (g_ldn.state != MC_LDN_STATE_STATION) { resp->result = LDN_RES_INVALID_STATE; break; }
         ldn_refresh_host_locked();
-        if (!g_ldn.have_host) { resp->result = LDN_RES_NETWORK_NOT_FOUND; break; }
+        if (g_ldn.nhosts == 0) { resp->result = LDN_RES_NETWORK_NOT_FOUND; break; }
+        // Find the NetworkInfo the game asked for by matching its NetworkId in
+        // the request data / input buffers.  Fall back to the first host.
+        int pick = -1;
+        for (int i = 0; i < g_ldn.nhosts && pick < 0; i++) {
+            const uint8_t *nid = g_ldn.hosts[i].nid;
+            int found = 0;
+            for (uint32_t off = 0; off + 0x20u <= req->data_size && !found; off += 4u) {
+                if (!memcmp(req->data + off, nid, 0x20)) found = 1;
+            }
+            for (int b = 0; b < 2 && !found; b++) {
+                uint64_t sz = 0;
+                const uint8_t *p = ipc_in_area(req, b, &sz);
+                for (uint64_t off = 0; p && off + 0x20u <= sz && !found; off += 4u) {
+                    if (!memcmp(p + off, nid, 0x20)) found = 1;
+                }
+            }
+            if (found) pick = i;
+        }
+        if (pick < 0) pick = 0;
+        ldn_copy_host_legacy(&g_ldn.hosts[pick]);
         if (cmd == 302 && req->data_size >= 0x44 + 0x30) {
             memcpy(g_ldn.user_config, req->data + 0x44, 0x20);
             g_ldn.user_config[0x20] = 0;
@@ -1310,7 +1438,8 @@ static void mc_ldn_user_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
             g_ldn.user_config[0x20] = 0;
         }
         ldn_state_transition_locked(MC_LDN_STATE_CONNECTED, 0, 1);
-        LOG("[mc_net] ldn Connect -> StationConnected (host node %u)\n", g_ldn.host_node);
+        LOG("[mc_net] ldn Connect -> StationConnected (host node %u, hosts=%d, pick=%d, data=%u)\n",
+            g_ldn.host_node, g_ldn.nhosts, pick, (unsigned)req->data_size);
         break;
     }
     case 304: { // Disconnect
@@ -1392,6 +1521,12 @@ MC_NET_KEEPALIVE uint32_t mc_net_shm_size(void) {
     return (uint32_t)MC_NET_SHM_SIZE;
 }
 
+// Full-width mailbox address for native hosts (wasm32 truncation is fine for
+// the JS bridge, but the PC x86-64 build needs the real pointer).
+void *mc_net_shm_addr(void) {
+    return (void *)&g_shm[0];
+}
+
 int mc_net_bridge_attached(void) {
     return le_ld32(g_shm + MC_NET_OFF_STATUS) != MC_NET_STATUS_OFF ? 1 : 0;
 }
@@ -1415,10 +1550,18 @@ void mc_net_register(void) {
     if (g_registered) return;
     g_registered = 1;
     mc_net_shm_init();
+#if defined(MC_PC_TARGET)
+    hle_register_ipc_service("ldn:u", mc_ldn_root_handler);
+    extern void pc_net_register_services(void);
+    pc_net_register_services();   // native bsd:u: real Winsock sockets (pc/src/pc_net.c)
+    LOG("[mc_net] PC native packet handler: bsd:u real sockets + ldn:u LAN discovery; shm=%u bytes\n",
+        (unsigned)MC_NET_SHM_SIZE);
+#else
     hle_register_ipc_service("bsd:u", mc_bsd_handler);
     hle_register_ipc_service("ldn:u", mc_ldn_root_handler);
     LOG("[mc_net] registered bsd:u (UDP relay) + ldn:u (local wireless) HLE; shm=%u bytes\n",
         (unsigned)MC_NET_SHM_SIZE);
+#endif
 }
 
 // ---- host/test helpers ----------------------------------------------------

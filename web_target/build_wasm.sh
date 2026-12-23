@@ -129,6 +129,7 @@ COMMON_FLAGS=(
   "${OPT_LEVEL}"
   -std=gnu11
   -DMC_WEB_TARGET=1
+  -DMC_LOG_IMPL=1
   # GLES3 has no desktop glDepthRange; webgl2_backend.c calls it once (line 1608).
   -DglDepthRange=glDepthRangef
   -sENVIRONMENT="${BROWSER_ENV}"
@@ -262,7 +263,7 @@ if [[ "${#LIFTED_SRCS[@]}" -gt 0 ]]; then
   printf '%s\n' "${WANT_STAMP}" > "${LIFTED_OBJ_DIR}/.flags"
 
   LIFT_CFLAGS=(
-    "${OPT_LEVEL}" -std=gnu11 -DMC_WEB_TARGET=1
+    "${OPT_LEVEL}" -std=gnu11 -DMC_WEB_TARGET=1 -DMC_LOG_IMPL=1
     -DglDepthRange=glDepthRangef
     -sUSE_ZLIB=1
     -pthread

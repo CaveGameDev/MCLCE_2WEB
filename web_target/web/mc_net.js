@@ -42,8 +42,11 @@
     HOST_ADV_LEN: 0x0B4, HOST_IP: 0x0B8, HOST_MAC: 0x0BC, HOST_NAME: 0x0C4,
     SELF_NAME: 0x0E4, LDN_SEQ: 0x104, OWN_ADV: 0x180, HOST_ADV: 0x300,
     PEERS: 0x480, TX_HEAD: 0x680, TX_TAIL: 0x684, TX_DATA: 0x688,
+    HOST_COUNT: 0x108, HOSTS: 0x1F000,
     RX_HEAD: 0x20000, RX_TAIL: 0x20004, RX_DATA: 0x20008
   };
+  var HOST_MAX = 8;
+  var HOST_STRIDE = 0x200;
 
   var STATUS_OFF = 0, STATUS_CONNECTING = 1, STATUS_CONNECTED = 2, STATUS_ERROR = 3;
   var LDN_AP_CREATED = 3;
@@ -80,6 +83,7 @@
     peerSeq: 0,
     host: 0,
     hostInfo: null,
+    hosts: [],               // all advertised LDN networks in the room
     status: STATUS_OFF,
     advSentSig: '',
     nameSent: '',
@@ -120,6 +124,18 @@
       for (var i = 0; i < n; i++) out[i] = bin.charCodeAt(i);
     } catch (e) {}
     return out;
+  }
+
+  function b64Len(s, max) {
+    s = String(s || '');
+    if (!s) return 0;
+    var pad = 0;
+    if (s.charAt(s.length - 1) === '=') pad++;
+    if (s.charAt(s.length - 2) === '=') pad++;
+    var n = ((s.length * 3) >> 2) - pad;
+    if (n < 0) n = 0;
+    if (max && n > max) n = max;
+    return n;
   }
 
   // ---- shared mailbox access -------------------------------------------------
@@ -180,24 +196,53 @@
     list.sort(function (a, b) { return a.node - b.node; });
     var count = Math.min(list.length, PEER_MAX);
     wrU32(OFF.PEER_COUNT, count);
-    var flags = (state.hostInfo && state.host ? 1 : 0) | (state.wsOpen ? 2 : 0);
+    var hosts = [];
+    for (var h = 0; h < state.hosts.length && hosts.length < HOST_MAX; h++) {
+      var hh = state.hosts[h];
+      if (hh && hh.node) hosts.push(hh);
+    }
+    if (!hosts.length && state.hostInfo && state.host) hosts.push(state.hostInfo);
+    var hi = hosts.length ? hosts[0] : null;
+    var h0 = hi ? (hi.node | 0) : 0;
+    var flags = (hi ? 1 : 0) | (state.wsOpen ? 2 : 0);
     wrU32(OFF.ROOM_FLAGS, flags);
-    var hi = (state.hostInfo && state.host) ? state.hostInfo : null;
-    wrU32(OFF.HOST_NODE, hi ? (state.host | 0) : 0);
+    wrU32(OFF.HOST_NODE, h0);
     if (hi) {
       wrU32(OFF.HOST_CHAN, (hi.channel | 0) & 0xffff);
       wrBytes(OFF.HOST_NID, bytesFromB64(hi.nid, 32));
       wrBytes(OFF.HOST_SP, bytesFromB64(hi.sp, 32));
       var adv = bytesFromB64(hi.adv, 0x180);
-      var advLen = Math.min(0x180, (String(hi.adv || '').length * 3 >> 2) || 0);
+      var advLen = (typeof hi.advLen === 'number') ? (hi.advLen | 0) : b64Len(hi.adv, 0x180);
+      if (advLen < 0) advLen = 0;
+      if (advLen > 0x180) advLen = 0x180;
       wrU32(OFF.HOST_ADV_LEN, advLen);
       wrBytes(OFF.HOST_ADV, adv);
-      wrBytes(OFF.HOST_IP, Array.isArray(hi.ip) ? hi.ip : [0, 0, 0, 0]);
-      wrBytes(OFF.HOST_MAC, Array.isArray(hi.mac) ? hi.mac : [0, 0, 0, 0, 0, 0]);
+      wrBytes(OFF.HOST_IP, (Array.isArray(hi.ip) && hi.ip.length === 4) ? hi.ip : [0, 0, 0, 0]);
+      wrBytes(OFF.HOST_MAC, (Array.isArray(hi.mac) && hi.mac.length === 6) ? hi.mac : [0, 0, 0, 0, 0, 0]);
       wrBytes(OFF.HOST_NAME, bytesFromB64(hi.name, 32));
     } else {
       wrU32(OFF.HOST_CHAN, 0);
       wrU32(OFF.HOST_ADV_LEN, 0);
+    }
+    // Multi-host table: up to 8 entries x 0x200 bytes (mc_net.h layout).
+    for (var hz = 0; hz < HOST_MAX * HOST_STRIDE; hz++) u8[OFF.HOSTS + hz] = 0;
+    var hcount = Math.min(hosts.length, HOST_MAX);
+    wrU32(OFF.HOST_COUNT, hcount);
+    for (var hj = 0; hj < hcount; hj++) {
+      var ent = hosts[hj];
+      var he = OFF.HOSTS + hj * HOST_STRIDE;
+      wrU32(he + 0x00, ent.node | 0);
+      wrU32(he + 0x04, (ent.channel | 0) & 0xffff);
+      var al = (typeof ent.advLen === 'number') ? (ent.advLen | 0) : b64Len(ent.adv, 0x180);
+      if (al < 0) al = 0;
+      if (al > 0x180) al = 0x180;
+      wrU32(he + 0x08, al);
+      wrBytes(he + 0x10, (Array.isArray(ent.ip) && ent.ip.length === 4) ? ent.ip : [0, 0, 0, 0]);
+      wrBytes(he + 0x14, (Array.isArray(ent.mac) && ent.mac.length === 6) ? ent.mac : [0, 0, 0, 0, 0, 0]);
+      wrBytes(he + 0x1C, bytesFromB64(ent.name, 0x20));
+      wrBytes(he + 0x3C, bytesFromB64(ent.nid, 0x20));
+      wrBytes(he + 0x5C, bytesFromB64(ent.sp, 0x20));
+      wrBytes(he + 0x7C, bytesFromB64(ent.adv, 0x180));
     }
     // Peer table: 8 * 0x40 bytes.
     for (var z = 0; z < PEER_MAX * PEER_STRIDE; z++) u8[OFF.PEERS + z] = 0;
@@ -210,7 +255,7 @@
       u8[pe + 0x0B] = 1;
       var nm = String(q.name || '');
       for (var c = 0; c < 0x20; c++) u8[pe + 0x0C + c] = c < nm.length ? (nm.charCodeAt(c) & 0xff) : 0;
-      wrU32(pe + 0x2C, (hi && q.node === state.host) ? 1 : 0);
+      wrU32(pe + 0x2C, (hi && q.node === h0) ? 1 : 0);
     }
     if (bumpSeq) {
       state.peerSeq = (state.peerSeq + 1) >>> 0;
@@ -352,6 +397,7 @@
     state.peers = {};
     state.host = 0;
     state.hostInfo = null;
+    state.hosts = [];
     state.advSentSig = '';
     state.lastLdnSeq = -1;
   }
@@ -461,8 +507,9 @@
             if (p && p.node) state.peers[p.node] = p;
           }
         }
+        state.hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
         state.host = msg.host | 0;
-        state.hostInfo = msg.hostInfo || null;
+        state.hostInfo = msg.hostInfo || state.hosts[0] || null;
         state.status = STATUS_CONNECTED;
         publishHeader(true);
         note('room ' + msg.room + ': node ' + state.node + ' ip ' + (state.ip || []).join('.'));
@@ -475,14 +522,27 @@
         break;
       case 'leave':
         if (msg.node) {
-          delete state.peers[msg.node | 0];
-          state.hostInfo = null;
+          var left = msg.node | 0;
+          delete state.peers[left];
+          state.hosts = state.hosts.filter(function (x) { return x && (x.node | 0) !== left; });
+          if ((state.host | 0) === left) { state.host = 0; state.hostInfo = null; }
           publishHeader(true);
         }
         break;
+      case 'hosts':
+        state.hosts = Array.isArray(msg.hosts) ? msg.hosts : [];
+        if (state.hosts.length) {
+          state.host = state.hosts[0].node | 0;
+          state.hostInfo = state.hosts[0];
+        } else {
+          state.host = 0;
+          state.hostInfo = null;
+        }
+        publishHeader(true);
+        break;
       case 'host':
         state.host = msg.host | 0;
-        state.hostInfo = msg.hostInfo || null;
+        state.hostInfo = msg.hostInfo || (state.hosts[0] || null);
         publishHeader(true);
         break;
       case 'pong':
@@ -586,6 +646,7 @@
         ip: state.ip,
         peers: Object.keys(state.peers).length,
         host: state.host,
+        hosts: state.hosts.length,
         hasHostInfo: !!state.hostInfo,
         txPackets: state.txPackets,
         rxPackets: state.rxPackets,

@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
-# build_pc.sh - build the native Windows PC client (pc/mc.exe).
+# build_pc.sh - build the native Windows PC client.
 #
-# Same recompiled C game code + runtime as the wasm build, compiled natively
-# with the WinLibs x86_64 MinGW toolchain. Rendering uses ANGLE's libEGL.dll /
-# libGLESv2.dll (OpenGL ES 3.0 over D3D11) placed next to the exe.
+# Two executables are produced by default:
+#   pc/mc.exe      release: no logging, no log file, no debug/test hooks
+#   pc/mc_dev.exe  dev: full logging to stderr + mc_dev.log, debug/test hooks
 #
-# Usage: bash pc/build_pc.sh [clean]
+# Usage:
+#   bash pc/build_pc.sh [clean]
+# Env:
+#   PC_JOBS=N          parallel compile jobs
+#   MC_PC_ONLY=rel|dev build only one variant
+#   MC_PC_OUT=<path>   output path (use with MC_PC_ONLY)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 RECOMP="${ROOT}/switch-wiiu-recomp-main"
 PC_DIR="${SCRIPT_DIR}"
-OBJ="${PC_DIR}/obj"
 GEN="${PC_DIR}/gen"
 PY="${ROOT}/tools/emsdk/python/3.13.3_64bit/python.exe"
 [ -x "${PY}" ] || PY="python"
 GCC="${MC_GCC:-/c/Users/david/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin/gcc.exe}"
 export TMPDIR="${ROOT}/build/tmp"
 export TMP="${TMPDIR}" TEMP="${TMPDIR}"
-mkdir -p "${TMPDIR}" "${OBJ}"
+mkdir -p "${TMPDIR}"
 
-if [[ "${1:-}" == "clean" ]]; then rm -rf "${OBJ}"; fi
-mkdir -p "${OBJ}"
+if [[ "${1:-}" == "clean" ]]; then rm -rf "${PC_DIR}/obj" "${PC_DIR}/obj_dev"; fi
 
 # 1) GL/EGL loader (generated from webgl2_backend.c + gl3.h)
 "${PY}" "${ROOT}/tools/gen_pc_gl.py" "${ROOT}/web_target/runtime/nvn/webgl2_backend.c" \
@@ -125,78 +128,97 @@ SOURCES+=(
   "${PC_DIR}/src/pc_input.c"
   "${PC_DIR}/src/pc_audio.c"
   "${PC_DIR}/src/pc_main.c"
+  "${PC_DIR}/src/pc_net.c"
+  "${PC_DIR}/src/pc_relay.c"
   "${GEN}/pc_gl_api.c"
   "${ROOT}/web_target/runtime/nvn/webgl2_backend.c"
 )
 
-# lifted game code (cached in pc/obj/lifted)
+# lifted game code (cached per variant)
 LIFTED_SRCS=()
 while IFS= read -r line; do LIFTED_SRCS+=("${line}"); done < <(find "${ROOT}/build/lifted" -name '*.c' | sort)
 
 JOBS="${PC_JOBS:-12}"
-LOG="${ROOT}/build/tmp/build_pc.log"
-: > "${LOG}"
-ok=0; fail=0
-compile_one() {
-  local src="$1" obj="$2"
-  shift 2
-  local lg="${LOG}"
-  if "${GCC}" "$@" -c "${src}" -o "${obj}.tmp" >> "${lg}" 2>&1; then
-    mv -f "${obj}.tmp" "${obj}"
+
+build_variant() {
+  local mode="$1" OBJ LOG OUT VFLAGS=()
+  if [[ "${mode}" == "dev" ]]; then
+    OBJ="${PC_DIR}/obj_dev"
+    LOG="${ROOT}/build/tmp/build_pc_dev.log"
+    OUT="${MC_PC_OUT:-${PC_DIR}/mc_dev.exe}"
+    VFLAGS=(-DMC_DEV_BUILD=1)
   else
-    echo "FAILED: ${src}" >> "${lg}"
-    rm -f "${obj}.tmp"
+    OBJ="${PC_DIR}/obj"
+    LOG="${ROOT}/build/tmp/build_pc.log"
+    if [[ -n "${MC_PC_ONLY:-}" && -n "${MC_PC_OUT:-}" ]]; then OUT="${MC_PC_OUT}"; else OUT="${PC_DIR}/mc.exe"; fi
+  fi
+  mkdir -p "${OBJ}"
+  : > "${LOG}"
+  local ok=0 fail=0
+  compile_one() {
+    local src="$1" obj="$2"
+    shift 2
+    if "${GCC}" "$@" -c "${src}" -o "${obj}.tmp" >> "${LOG}" 2>&1; then
+      mv -f "${obj}.tmp" "${obj}"
+    else
+      echo "FAILED: ${src}" >> "${LOG}"
+      rm -f "${obj}.tmp"
+      return 1
+    fi
+  }
+  echo "[pc:${mode}] compiling ${#SOURCES[@]} runtime objects + ${#LIFTED_SRCS[@]} lifted sources..."
+  local objs=() running=0
+  for src in "${SOURCES[@]}"; do
+    local base="$(basename "${src}" .c)" obj
+    case "${src}" in
+      */tools/external/*) obj="${OBJ}/$(basename "$(dirname "$(dirname "${src}")")")_${base}.o" ;;
+      *) obj="${OBJ}/${base}.o" ;;
+    esac
+    objs+=("${obj}")
+    if [[ ! -f "${obj}" || "${src}" -nt "${obj}" ]]; then
+      local extra=()
+      if [[ "${base}" == "game_main" ]]; then extra+=(-Dmain=mc_game_main -D__EMSCRIPTEN_PTHREADS__=1); fi
+      compile_one "${src}" "${obj}" "${extra[@]}" "${VFLAGS[@]}" "${CFLAGS[@]}" &
+      running=$((running + 1))
+      if [[ "${running}" -ge "${JOBS}" ]]; then wait -n || true; running=$((running - 1)); fi
+    fi
+  done
+  for src in "${LIFTED_SRCS[@]}"; do
+    local rel="${src#${ROOT}/build/lifted/}"
+    local obj="${OBJ}/lifted_${rel//\//_}.o"
+    objs+=("${obj}")
+    if [[ ! -f "${obj}" || "${src}" -nt "${obj}" ]]; then
+      compile_one "${src}" "${obj}" "${VFLAGS[@]}" "${CFLAGS[@]}" &
+      running=$((running + 1))
+      if [[ "${running}" -ge "${JOBS}" ]]; then wait -n || true; running=$((running - 1)); fi
+    fi
+  done
+  wait || true
+  local missing=0
+  for o in "${objs[@]}"; do
+    if [[ ! -f "${o}" ]]; then echo "[pc:${mode}] missing object: ${o}" >&2; missing=$((missing + 1)); fi
+  done
+  if [[ "${missing}" -ne 0 ]]; then
+    echo "[pc:${mode}] ${missing} object(s) failed; see ${LOG}" >&2
     return 1
   fi
+  mkdir -p "$(dirname "${OUT}")"
+  echo "[pc:${mode}] linking ${OUT}..."
+  "${GCC}" -O2 -static "${objs[@]}" -o "${OUT}" \
+    -lwinmm -luser32 -lgdi32 -lws2_32 -lshlwapi -liphlpapi -lwinhttp >> "${LOG}" 2>&1
+  local rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "[pc:${mode}] LINK FAILED (rc=${rc}); see ${LOG}" >&2
+    tail -n 25 "${LOG}" >&2
+    return 1
+  fi
+  echo "[pc:${mode}] built ${OUT} ($(du -h "${OUT}" | cut -f1))"
 }
 
-echo "[pc] compiling ${#SOURCES[@]} runtime objects + ${#LIFTED_SRCS[@]} lifted sources..."
-objs=()
-running=0
-pids=()
-for src in "${SOURCES[@]}"; do
-  base="$(basename "${src}" .c)"
-  case "${src}" in
-    */tools/external/*) obj="${OBJ}/$(basename "$(dirname "$(dirname "${src}")")")_${base}.o" ;;
-    *) obj="${OBJ}/${base}.o" ;;
-  esac
-  objs+=("${obj}")
-  if [[ ! -f "${obj}" || "${src}" -nt "${obj}" ]]; then
-    extra=()
-    if [[ "${base}" == "game_main" ]]; then extra+=(-Dmain=mc_game_main -D__EMSCRIPTEN_PTHREADS__=1); fi
-    compile_one "${src}" "${obj}" "${extra[@]}" "${CFLAGS[@]}" &
-    running=$((running + 1))
-    if [[ "${running}" -ge "${JOBS}" ]]; then wait -n || true; running=$((running - 1)); fi
-  fi
-done
-for src in "${LIFTED_SRCS[@]}"; do
-  rel="${src#${ROOT}/build/lifted/}"
-  obj="${OBJ}/lifted_${rel//\//_}.o"
-  objs+=("${obj}")
-  if [[ ! -f "${obj}" || "${src}" -nt "${obj}" ]]; then
-    compile_one "${src}" "${obj}" "${CFLAGS[@]}" &
-    running=$((running + 1))
-    if [[ "${running}" -ge "${JOBS}" ]]; then wait -n || true; running=$((running - 1)); fi
-  fi
-done
-wait || true
-
-missing=0
-for o in "${objs[@]}"; do
-  if [[ ! -f "${o}" ]]; then echo "[pc] missing object: ${o}" >&2; missing=$((missing + 1)); fi
-done
-if [[ "${missing}" -ne 0 ]]; then
-  echo "[pc] ${missing} object(s) failed; see ${LOG}" >&2
-  exit 1
+if [[ -n "${MC_PC_ONLY:-}" ]]; then
+  build_variant "${MC_PC_ONLY}" || exit 1
+else
+  build_variant dev || exit 1
+  build_variant rel || exit 1
 fi
-echo "[pc] linking pc/mc.exe..."
-"${GCC}" -O2 -static "${objs[@]}" -o "${PC_DIR}/mc.exe" \
-  -lwinmm -luser32 -lgdi32 -lws2_32 -lshlwapi >> "${LOG}" 2>&1
-rc=$?
-if [[ "${rc}" -ne 0 ]]; then
-  echo "[pc] LINK FAILED (rc=${rc}); see ${LOG}" >&2
-  tail -n 25 "${LOG}" >&2
-  exit 1
-fi
-echo "[pc] built ${PC_DIR}/mc.exe ($(du -h "${PC_DIR}/mc.exe" | cut -f1))"
 ls -la "${PC_DIR}"/*.dll 2>/dev/null | sed 's/^/[pc] /'

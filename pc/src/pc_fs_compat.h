@@ -13,6 +13,12 @@
 
 int pc_fs_init(const char *exe_dir);
 
+#ifdef MC_DEV_BUILD
+#define PC_DBG_LOG(...) do { fprintf(stderr, __VA_ARGS__); } while (0)
+#else
+#define PC_DBG_LOG(...) ((void)0)
+#endif
+
 FILE *pc_fopen(const char *path, const char *mode);
 size_t pc_fread(void *ptr, size_t size, size_t nmemb, FILE *stream);
 size_t pc_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream);

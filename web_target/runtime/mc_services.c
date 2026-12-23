@@ -12,6 +12,7 @@
 // ("en-US" unless ACNH_LANG overrides it).
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "cpu.h"
@@ -489,7 +490,11 @@ static void hle_mc_friends_get_friend_list(Cpu *c)
 {
     mc_svc_trace("friends::GetFriendList");
     // (int* outCount, Friend* outFriends, const Uid&, int startIndex, int count, const FriendFilter&)
-    if (c->x[0]) g_st32(c->x[0], 0u);
+    uint64_t out_count = c->x[0];
+    uint64_t out_friends = c->x[1];
+    int max_count = (int)c->x[4];
+    if (out_friends && max_count > 0) g_zero(out_friends, 0x200u);
+    if (out_count) g_st32(out_count, 0u);
     c->x[0] = RES_OK;
 }
 
@@ -527,6 +532,34 @@ static void hle_mc_friends_get_play_history_key(Cpu *c)
 }
 
 // ---------------------------------------------------------------------------
+// process termination (C runtime exit/abort imports)
+// ---------------------------------------------------------------------------
+// main imports _Exit and abort.  Without handlers they resolve to the generic
+// logging stub, which RETURNS to the caller instead of ending the process, so
+// the game's Exit Game path can hang or keep running.  End the guest run here:
+// stop the game loop, unwind the calling guest thread, and let the host clean up.
+extern void wiiu_platform_exit_wiiu(void);
+extern void kernel_signal_stop_threads(void);
+extern void rt_unwind_point(void);
+extern void wiiu_log_flush(void);
+extern void wiiu_sleep_ns(uint64_t ns);
+
+static void mc_svc_terminate(const char *which, Cpu *c)
+{
+    int code = (int)(int64_t)c->x[0];
+    LOG("[mc-svc] %s(%d) called -> exit game\n", which, code);
+    wiiu_log_flush();
+    wiiu_platform_exit_wiiu();
+    kernel_signal_stop_threads();
+    rt_unwind_point();
+    for (;;) wiiu_sleep_ns(1000000000ull);
+}
+
+static void hle_mc_Exit(Cpu *c) { mc_svc_terminate("_Exit", c); }
+static void hle_mc_exit(Cpu *c) { mc_svc_terminate("exit", c); }
+static void hle_mc_abort(Cpu *c) { mc_svc_terminate("abort", c); }
+
+// ---------------------------------------------------------------------------
 // registration
 // ---------------------------------------------------------------------------
 static bool g_mc_services_registered;
@@ -535,6 +568,12 @@ static void mc_services_register_impl(void)
 {
     if (g_mc_services_registered) return;
     g_mc_services_registered = true;
+
+    // process exit imports
+    hle_register("_Exit", hle_mc_Exit);
+    hle_register("exit", hle_mc_exit);
+    hle_register("_exit", hle_mc_exit);
+    hle_register("abort", hle_mc_abort);
 
     // nn::vi
     hle_register("_ZN2nn2vi10InitializeEv", hle_mc_vi_initialize);
