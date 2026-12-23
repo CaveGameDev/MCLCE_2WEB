@@ -1,4 +1,4 @@
-Minecraft: Nintendo Switch Edition — web dist (build 20261223-002935)
+Minecraft: Nintendo Switch Edition — web dist (build 20261223-203624)
 
 Serve locally (COOP/COEP + Range + sw.js):
     python serve.py 8765
@@ -15,8 +15,3 @@ The game assets (romfs + exefs) are packed in ./assets/client.data.000 ..
 folder runs by itself: copy out/ anywhere and run  python serve.py 8765 .
 (A single ./client.data file is also accepted; without any archive, serve.py
 falls back to ./romfs + ./exefs folders or to the repo's nsp_decrypted/program/*.)
-
-GitHub Pages note: recomp.wasm is stored here as recomp.wasm.gz (the raw
-wasm is 110 MiB, over GitHub's 100 MiB file limit). shell/ui.js downloads it,
-decompresses it with DecompressionStream and passes the bytes to Emscripten as
-Module.wasmBinary. Everything else is the same as the out/ build folder.

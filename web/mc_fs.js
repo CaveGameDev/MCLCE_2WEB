@@ -233,8 +233,8 @@
     var fileCache = {};     // rel -> Uint8Array (whole small files)
     var fileOrder = [];
     var fileCacheBytes = 0;
-    var SMALL_FILE_MAX = 4 * 1024 * 1024;        // fetch whole file once, cache it
-    var FILE_CACHE_MAX_BYTES = 96 * 1024 * 1024; // LRU budget for whole files
+    var SMALL_FILE_MAX = 4 * 1024 * 1024;         // fetch whole file once, cache it
+    var FILE_CACHE_MAX_BYTES = 320 * 1024 * 1024; // LRU budget for whole files
     var BLOCK_SIZE = 256 * 1024;                 // block cache for big streaming files
     var BLOCK_CACHE_MAX_BYTES = 64 * 1024 * 1024;
     var blockCache = {};    // rel -> { blocks: { idx: Uint8Array } }
@@ -243,6 +243,63 @@
     var sizeCache = {};     // rel -> number (HEAD results)
     var base = String(baseUrl || '/romfs').replace(/\/+$/, '');
     var inflightReads = 0;
+
+    // Hosts without HTTP Range (e.g. Cloudflare Pages) get the RomFS split into
+    // a small shared prefix pack (/romfs_packs/prefix.bin: first bytes of every
+    // file) and per-file tail chunks (tNNNN.pCCC), described by
+    // /romfs_packs.json.  The guest reads full data of only ~45 files at boot;
+    // all other files are served from the one prefix pack.  This cuts boot
+    // downloads from ~497 MiB to ~50 MiB and requests to ~48 sync XHRs.
+    var packsMap = loadPacksMap();
+    var packCache = {};
+    var packOrder = [];
+    var packBytes = 0;
+    var PACK_CACHE_MAX_BYTES = 192 * 1024 * 1024;
+
+    function loadPacksMap() {
+      try {
+        var x = xhrSync('GET', '/romfs_packs.json', { 'Accept': 'application/json' });
+        if (x.status < 200 || x.status >= 300) return null;
+        var txt = (x.responseText || '').replace(/^\uFEFF/, '').trim();
+        if (!txt || txt.charAt(0) !== '{') return null;
+        var o = JSON.parse(txt);
+        if (!o || !o.files || typeof o.files !== 'object') return null;
+        return o;
+      } catch (e) { return null; }
+    }
+
+    function padNum(n, w) {
+      var s = String(n);
+      while (s.length < w) s = '0' + s;
+      return s;
+    }
+
+    function packUrl(key) {
+      if (key === 'prefix') return '/romfs_packs/' + (packsMap.prefix || 'prefix.bin');
+      var sep = key.indexOf('_');
+      var tid = key.substring(1, sep);
+      var chunk = key.substring(sep + 1);
+      return '/romfs_packs/t' + padNum(tid, 4) + '.p' + padNum(chunk, 3);
+    }
+
+    function getPack(key) {
+      if (packCache[key]) return packCache[key];
+      var x = xhrSync('GET', packUrl(key), null, 'arraybuffer');
+      if (x.status !== 200 && x.status !== 206) throw fsErr(ENOENT);
+      var u8 = xhrBytes(x);
+      packCache[key] = u8;
+      packOrder.push({ key: key, bytes: u8.length });
+      packBytes += u8.length;
+      while (packBytes > PACK_CACHE_MAX_BYTES && packOrder.length > 1) {
+        var o = packOrder.shift();
+        var ob = packCache[o.key];
+        if (ob) {
+          packBytes -= ob.length;
+          delete packCache[o.key];
+        }
+      }
+      return u8;
+    }
 
     function cacheWhole(rel, u8) {
       if (fileCache[rel]) return;
@@ -431,6 +488,38 @@
           if (start == null) start = 0;
           if (start >= sz || length <= 0) return 0;
           var want = Math.min(length, sz - start);
+          var pk = (packsMap && packsMap.files) ? packsMap.files[rel] : null;
+          if (pk && pk.l >= 0) {
+            var tc = packsMap.chunk_size || (16 * 1024 * 1024);
+            var doneK = 0;
+            while (doneK < want) {
+              var posK = start + doneK;
+              if (posK < pk.l) {
+                var pre = getPack('prefix');
+                var inP = pk.p + posK;
+                if (inP >= pre.length) break;
+                var nP = Math.min(want - doneK, pk.l - posK, pre.length - inP);
+                if (nP <= 0) break;
+                buffer.set(pre.subarray(inP, inP + nP), offset + doneK);
+                doneK += nP;
+              } else {
+                if (pk.t < 0) break;
+                var tailPos = posK - pk.l;
+                var ci = Math.floor(tailPos / tc);
+                if (ci >= pk.c) break;
+                var tb = getPack('t' + pk.t + '_' + ci);
+                var inT = tailPos - ci * tc;
+                if (inT >= tb.length) break;
+                var nT = Math.min(want - doneK, tb.length - inT);
+                if (nT <= 0) break;
+                buffer.set(tb.subarray(inT, inT + nT), offset + doneK);
+                doneK += nT;
+              }
+            }
+            fsStats.reads++; fsStats.bytes += doneK;
+            fsStatsNote();
+            return doneK;
+          }
           var bytes = fileCache[rel] || null;
           if (!bytes && sz > 0 && sz <= SMALL_FILE_MAX) {
             // Small file: download it once (single Range request) and cache it,

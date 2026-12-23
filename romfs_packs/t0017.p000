@@ -1,0 +1,368 @@
+
+				<!-- 7.5% -->
+				<Kit weight="75" kpScore="10">
+					<Item id="298">           <!-- Leather Helmet - Respiration 1-->
+						<Enchantment id="5" level="1"/>
+					</Item>
+					<Item id="301"/>          <!-- Leather Boots -->
+					<Item id="268"/>          <!-- Wooden Sword -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="298">           <!-- Leather Helmet - Respiration 1-->
+						<Enchantment id="5" level="1"/>
+					</Item>
+					<Item id="301"/>          <!-- Leather Boots -->
+					<Item id="275"/>				  <!-- Stone Axe -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="298">           <!-- Leather Helmet - Respiration 1-->
+						<Enchantment id="5" level="1"/>
+					</Item>
+					<Item id ="261"/>         <!-- Bow -->
+					<Item id="262" qty="5"/>  <!-- Arrow -->
+				</Kit>
+
+
+				<!-- Gardener -->
+				<!-- 7.5% -->
+				<Kit weight="75" kpScore="10">
+					<Item id="359">           <!-- Shears - Sharpness 2 -->
+						<Enchantment id="16" level="2" override="true"/>
+					</Item>
+					<Item id="373" aux="16392"/>   <!-- Splash Potion of Weakness -->
+					<Item id="301"/>          <!-- Leather Boots -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="256">           <!-- Iron shovel - Knockback -->
+						<Enchantment id="19" level="1" override="true"/>
+					</Item>
+					<Item id="301"/>          <!-- Leather Boots -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="346">           <!-- Fishing Rod - Knockback -->
+						<Enchantment id="19" level="1" override="true"/>
+					</Item>
+					<Item id="313"/>          <!-- Diamond Boots -->
+				</Kit>
+
+
+				<!-- Pyro Farmer -->
+				<!-- 7.5% -->
+				<Kit weight="75" kpScore="10">
+					<Item id="290">                   <!-- Wooden Hoe - Fire Aspect 1 - Sharpness 1 -->
+						<Enchantment id="20" level="1" override="true"/>
+						<Enchantment id="16" level="1" override="true"/>
+					</Item>
+					<Item id="300"/>                  <!-- Leather Leggings -->
+					<Item id="373" aux="16394"/>      <!-- Splash Potion of Slowness -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="385" qty="10"/>         <!-- Fire Charge -->
+					<Item id="301"/>                  <!-- Leather Boots -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="273" qty="1">           <!-- Stone Shovel - Fire Aspect 1 -->
+						<Enchantment id="20" level="1" override="true"/>
+					</Item>
+					<Item id="301"/>                  <!-- Leather Boots -->
+				</Kit>
+
+
+				<!-- Food -->
+				<ChestItem kpScore="2">
+					<!-- 4J-JEV: Default auxValue = 0, qty = 1 -->
+					<Item id="260"/> <!-- Apple -->
+				</ChestItem>
+				<ChestItem kpScore="4">
+					<Item id="320"/> <!-- Cooked Porkchop -->
+				</ChestItem>
+
+			</LootGroup>
+			
+			
+			<!--  ****************************************************************  -->
+			<!-- THESE ITEMS WILL BEGIN FILLING THE STARTING CHESTS AFTER X MINUTES -->
+			<!--  ****************************************************************  -->
+
+			<LootGroup name="UpdateItems" kpScore="3" distributionMethod="WeightedRandom">
+
+				<!-- Food ~25% -->
+				<ChestItem minCount="1" maxCount="2" weight="14" playersForMin="2">
+					<Item id="260"/> <!-- Apple -->
+				</ChestItem>
+				<ChestItem minCount="1" maxCount="1" weight="10" playersForMin="2">
+					<Item id="320"/> <!-- Cooked Porkchop -->
+				</ChestItem>
+				<ChestItem minCount="1" maxCount="1" weight="1" playersForMin="2">
+					<Item id="322"/> <!-- Golden Apple -->
+				</ChestItem>
+
+				<!-- Potions ~18% -->
+				<!-- Potions - Regular -->
+				<ChestItem minCount="1" maxCount="1" weight="2">
+					<Item id="373" aux="8229"/> <!-- Potion of Healing -->
+					<Item id="373" aux="8193"/> <!-- Potion of Regeneration (0:45) -->
+					<Item id="373" aux="8194"/> <!-- Potion of Swiftness (3:00) -->
+					<Item id="373" aux="8195"/> <!-- Potion of Fire Resistance -->
+					<Item id="373" aux="8206"/> <!-- Potion of Invisibility -->
+				</ChestItem>
+				<!-- Potions - Splash -->
+				<ChestItem minCount="1" maxCount="1" weight="2">
+					<Item id="373" aux="16420"/> <!-- Splash Potion of Poison 2 (0:45) -->
+					<Item id="373" aux="16392"/> <!-- Splash Potion of Weakness (1:30) -->
+					<Item id="373" aux="16394"/> <!-- Splash Potion of Slowness (1:30) -->
+					<Item id="373" aux="16396"/> <!-- Splash Potions of Harming -->
+				</ChestItem>
+
+				<!-- Arrows ~21% -->
+				<ChestItem minCount="1" maxCount="1" weight="21" playersForMin="0">
+					<Item id="262" qty="5"/>  <!-- Arrow -->
+				</ChestItem>
+
+				<!-- Weapons and Armour ~20% -->
+				<ChestItem minCount="1" maxCount="1" weight="6" playersForMin="0">        
+					<Item id="268"/>          <!-- Wooden Sword-->
+					<Item id="271"/>          <!-- Wooden Axe-->
+				</ChestItem>
+				<ChestItem minCount="1" maxCount="1" weight="8" playersForMin="0">
+					<Item id ="261"/>         <!-- Bow -->
+				</ChestItem>
+
+				<!-- Specials ~16%  -->
+				<ChestItem minCount="1" maxCount="1" weight="1">
+					<Item id="272"> <!-- Stone Sword - Fire Aspect -->
+						<Enchantment id="20" level="1"/>
+					</Item>
+					<Item id="258"> <!-- Iron Axe - Knockback -->
+						<Enchantment id="19" level="1" override="true"/>
+					</Item>
+					<Item id="278"/> <!-- Diamond Pickaxe -->
+					<Item id="277"> <!-- Diamond shovel - Knockback 2 -->
+						<Enchantment id="19" level="2" override="true"/>
+					</Item>
+
+					<Item id="261"> <!-- Bow - Power -->
+						<Enchantment id="48" level="1"/>
+					</Item>
+					<Item id ="261"> <!-- Bow - Punch -->
+						<Enchantment id="49" level="1" override="true"/>
+					</Item>
+					<Item id ="261"> <!-- Bow - Flame -->
+						<Enchantment id="50" level="1" override="true"/>
+					</Item>
+
+					<Item id="46" qty="3"/> <!-- TNT -->
+
+					<Item id="314"> <!-- Gold Helmet - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="315"> <!-- Gold Chest - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="316"> <!-- Gold Leggings - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="317"> <!-- Gold Boots - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="306"> <!-- Iron Helmet - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="307"> <!-- Iron Chestplate - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="308"> <!-- Iron Leggings - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="309"> <!-- Iron Boots - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+				</ChestItem>
+ 
+			</LootGroup>
+
+			<!--  ****************************************************************  -->
+			<!--                 ITEM LISTS FOR THE OUTER CHESTS                    -->
+			<!--  ****************************************************************  -->
+			
+			<LootGroup name="OuterItems" kpScore="20" distributionMethod="KitKPRandom">
+
+				<!-- Sword -->
+				<!-- 20% -->
+				<Kit weight="100" kpScore="10">
+					<Item id="268"/> <!-- Wooden Sword-->
+				</Kit>
+
+				<!-- Bow -->
+				<!-- 20% -->
+				<Kit weight="100" kpScore="10">
+					<Item id ="261"/> <!-- Bow -->
+					<Item id="262" qty="5"/> <!-- Arrow -->
+				</Kit>
+
+				<!-- Axe -->
+				<!-- 20% -->
+				<Kit weight="100" kpScore="10">
+					<Item id="271"/> <!-- Wooden Axe-->
+				</Kit>
+
+				<!-- PickAxe -->
+				<!-- 20% -->
+				<Kit weight="100" kpScore="10">
+					<Item id="270"> <!-- Wooden Pickaxe - Sharpness 1 -->
+						<Enchantment id="16" level="1" override="true"/>
+					</Item>
+				</Kit>
+
+				<!-- Shovel -->
+				<!-- 20% -->
+				<Kit weight="100" kpScore="10">
+					<Item id="269"> <!-- Wooden Shovel - Sharpness 2 -->
+						<Enchantment id="16" level="2" override="true"/>
+					</Item>
+				</Kit>
+
+				<!-- Food -->
+				<ChestItem kpScore="1">				
+					<Item id="260"/> <!-- Apple -->
+				</ChestItem>
+				<ChestItem kpScore="2">
+					<Item id="320"/> <!-- Cooked Porkchop -->
+				</ChestItem>
+				
+				<!-- Potions - Regular -->
+				<ChestItem kpScore="3">
+					<Item id="373" aux="8229" qty="3" /> <!-- Potion of Healing -->
+					<Item id="373" aux="8193"/> <!-- Potion of Regeneration (0:45) -->
+					<Item id="373" aux="8194"/> <!-- Potion of Swiftness (3:00) -->
+					<Item id="373" aux="8195"/> <!-- Potion of Fire Resistance -->
+					<Item id="373" aux="8206"/> <!-- Potion of Invisibility -->
+				</ChestItem>
+				
+				<!-- Potions - Splash -->
+				<ChestItem kpScore="3">
+					<Item id="373" aux="16420"/> <!-- Splash Potion of Poison 2 (0:45) -->
+					<Item id="373" aux="16392"/> <!-- Splash Potion of Weakness (1:30) -->
+					<Item id="373" aux="16394"/> <!-- Splash Potion of Slowness (1:30) -->
+					<Item id="373" aux="16396"/> <!-- Splash Potions of Harming -->
+				</ChestItem>
+
+				<ChestItem kpScore="4">
+					<Item id="298"/> <!-- Leather Helmet -->
+					<Item id="299"/> <!-- Leather Chest -->
+					<Item id="300"/> <!-- Leather Leggings -->
+					<Item id="301"/> <!-- Leather Boots -->
+					<Item id="302"/> <!-- Chainmail Helmet -->
+					<Item id="303"/> <!-- Chainmail Chest -->
+					<Item id="304"/> <!-- Chainmail Leggings -->
+					<Item id="305"/> <!-- Chainmail Boots -->
+				</ChestItem>  
+
+				<!-- Specials -->
+				<ChestItem kpScore="5">
+					<Item id="314">       <!-- Gold Helmet - PROTECTION 1 -->
+						<Enchantment id="0" level ="1" />
+					</Item>
+					<Item id="317">       <!-- Gold Boots - PROTECTION 1 -->
+						<Enchantment id="0" level ="1" />
+					</Item>
+				</ChestItem>
+
+			</LootGroup>
+
+			<!--  ****************************************************************  -->
+			<!--        THESE ITEMS WILL BE PLACED INTO HIGH VALUE CHESTS           -->
+			<!--  ****************************************************************  -->			
+
+			<LootGroup name="HVItems" kpScore="18" distributionMethod="KitKPGreedy">
+
+				<!-- Food -->
+				<ChestItem kpScore="1">
+					<Item id="260"/> <!-- Apple -->
+				</ChestItem>
+				<ChestItem kpScore="1">
+					<Item id="320"/> <!-- Cooked Porkchop -->
+				</ChestItem>
+				<ChestItem kpScore="3">
+					<Item id="322"/> <!-- Golden Apple -->
+				</ChestItem>
+
+				<!-- Weapons and Armour -->
+				<!-- 4J-JEV: Default auxValue = 0, qty = 1 -->
+				<Kit weight="1" kpScore="10">
+					<Item id="272"> <!-- Stone Sword - Fire Aspect -->
+						<Enchantment id="20" level="1"/>
+					</Item>
+				</Kit>
+				<Kit weight="1" kpScore="10">
+					<Item id="258"> <!-- Iron Axe - Knockback -->
+						<Enchantment id="19" level="1" override="true"/>
+					</Item>
+				</Kit>
+				<Kit weight="1" kpScore="10">
+					<Item id="278"/> <!-- Diamond Pickaxe -->
+				</Kit>
+				<Kit weight="75" kpScore="10">
+					<Item id="277"> <!-- Diamond Shovel - Knockback 2 -->
+						<Enchantment id="19" level="2" override="true"/>
+					</Item>
+				</Kit>
+
+				<Kit weight="1" kpScore="10">
+					<Item id="261"> <!-- Bow - Power -->
+						<Enchantment id="48" level="1"/>
+						<Item id="262" qty="5"/> <!-- Arrows -->
+					</Item>
+				</Kit>
+				<Kit weight="1" kpScore="10">
+					<Item id ="261"> <!-- Bow - Punch -->
+						<Enchantment id="49" level="1" override="true"/>
+						<Item id="262" qty="5"/> <!-- Arrows -->
+					</Item>
+				</Kit>
+				<Kit weight="1" kpScore="10">
+					<Item id ="261"> <!-- Bow - Flame -->
+						<Enchantment id="50" level="1" override="true"/>
+						<Item id="262" qty="5"/> <!-- Arrows -->
+					</Item>
+				</Kit>
+
+				<Kit weight="1" kpScore="10">
+					<Item id="46" qty="3"/> <!-- TNT -->
+				</Kit>
+
+				<ChestItem kpScore="3">
+					<Item id="314"> <!-- Gold Helmet - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="315"> <!-- Gold Chest - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="316"> <!-- Gold Leggings - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="317"> <!-- Gold Boots - PROTECTION -->
+						<Enchantment id="0" level="2" />
+					</Item>
+					<Item id="306"> <!-- Iron Helmet - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="307"> <!-- Iron Chestplate - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="308"> <!-- Iron Leggings - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+					<Item id="309"> <!-- Iron Boots - THORNS -->
+						<Enchantment id="7" level="1"/>
+					</Item>
+				</ChestItem>
+
+		 </LootGroup>
+		</Variation>
+
+	</Variations>
+	<ScoreMap>
+		<Event_Kill>1</Event_Kill>
+	</ScoreMap>
+</GameMode>
