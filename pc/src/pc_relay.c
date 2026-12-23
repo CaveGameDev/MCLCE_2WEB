@@ -54,10 +54,10 @@ typedef struct {
 } RPeer;
 
 static volatile int g_rlock;
-static void relay_lock(void) { while (__atomic_exchange_n(&g_rlock, 1, __ATOMIC_ACQUIRE)) {} }
+static void relay_lock(void) { while (__atomic_exchange_n(&g_rlock, 1, __ATOMIC_ACQUIRE)) SwitchToThread(); }
 static void relay_unlock(void) { __atomic_store_n(&g_rlock, 0, __ATOMIC_RELEASE); }
 static volatile int g_slock;
-static void send_lock(void) { while (__atomic_exchange_n(&g_slock, 1, __ATOMIC_ACQUIRE)) {} }
+static void send_lock(void) { while (__atomic_exchange_n(&g_slock, 1, __ATOMIC_ACQUIRE)) SwitchToThread(); }
 static void send_unlock(void) { __atomic_store_n(&g_slock, 0, __ATOMIC_RELEASE); }
 
 static void rlog(const char *fmt, ...) {
@@ -878,16 +878,35 @@ void pc_relay_start(void) {
     wiiu_log("[pc_relay] starting online room client: %s room=%s\n", s_server, s_room);
 }
 
+static unsigned __stdcall relay_ws_shutdown_thread(void *arg) {
+    HINTERNET ws = (HINTERNET)arg;
+    // Best effort close frame; may block on a slow network, so it runs here
+    // and never delays process exit.
+    WinHttpWebSocketShutdown(ws, 1000, NULL, 0);
+    return 0;
+}
+
 void pc_relay_stop(void) {
     if (!s_started) return;
     s_stop = 1;
     s_connected = 0;
-    // Ask WinHTTP to close the socket; the receive thread owns the handle and
-    // closes it on the way out (closing it from two threads would race).
-    send_lock();
-    if (s_hWs) WinHttpWebSocketShutdown(s_hWs, 1000, NULL, 0);
-    send_unlock();
-    if (s_rx_thread) { WaitForSingleObject(s_rx_thread, 500); CloseHandle(s_rx_thread); s_rx_thread = NULL; }
-    if (s_tick_thread) { WaitForSingleObject(s_tick_thread, 1500); CloseHandle(s_tick_thread); s_tick_thread = NULL; }
+    // Never wait long on the network during exit: ask the socket to close on
+    // a helper thread, then wait briefly for our loops to notice s_stop.
+    HINTERNET ws = NULL;
+    for (int i = 0; i < 100; i++) {
+        if (__atomic_exchange_n(&g_slock, 1, __ATOMIC_ACQUIRE) == 0) {
+            ws = s_hWs;
+            __atomic_store_n(&g_slock, 0, __ATOMIC_RELEASE);
+            break;
+        }
+        SwitchToThread();
+        Sleep(1);
+    }
+    if (ws) {
+        HANDLE th = (HANDLE)_beginthreadex(NULL, 0, relay_ws_shutdown_thread, ws, 0, NULL);
+        if (th) CloseHandle(th);
+    }
+    if (s_tick_thread) { WaitForSingleObject(s_tick_thread, 300); CloseHandle(s_tick_thread); s_tick_thread = NULL; }
+    if (s_rx_thread) { WaitForSingleObject(s_rx_thread, 300); CloseHandle(s_rx_thread); s_rx_thread = NULL; }
     s_started = 0;
 }

@@ -112,6 +112,11 @@ mkdir -p "$OUT/shell" "$OUT/web"
 
 cp -f "$SRC/index.html" "$OUT/index.html"
 cp -f "$SRC/recomp.js" "$SRC/recomp.wasm" "$SRC/recomp.data" "$OUT/"
+# Cloudflare Pages response headers: native cross-origin isolation (COOP/COEP)
+# so SharedArrayBuffer and the pthread pool work without a reload.
+if [ -f "$ROOT/web_target/pages_headers" ]; then
+  cp -f "$ROOT/web_target/pages_headers" "$OUT/_headers"
+fi
 for extra in recomp.worker.js recomp.map; do
   [ -f "$SRC/$extra" ] && cp -f "$SRC/$extra" "$OUT/$extra"
 done

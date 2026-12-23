@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # build_pc.sh - build the native Windows PC client.
 #
-# Two executables are produced by default:
-#   pc/mc.exe      release: no logging, no log file, no debug/test hooks
-#   pc/mc_dev.exe  dev: full logging to stderr + mc_dev.log, debug/test hooks
+# Three executables are produced by default:
+#   pc/mc.exe             release: no logging, no log file, no debug/test hooks
+#   pc/mc_dev.exe         dev: full logging to stderr + mc_dev.log, debug/test hooks
+#   pc/mc_production.exe  single file: embedded lightly-encrypted game data and
+#                         ANGLE DLLs, no files next to it (saves in LocalAppData)
 #
 # Usage:
 #   bash pc/build_pc.sh [clean]
 # Env:
-#   PC_JOBS=N          parallel compile jobs
-#   MC_PC_ONLY=rel|dev build only one variant
-#   MC_PC_OUT=<path>   output path (use with MC_PC_ONLY)
+#   PC_JOBS=N                  parallel compile jobs
+#   MC_PC_ONLY=rel|dev|prod    build only one variant
+#   MC_PC_OUT=<path>           output path (use with MC_PC_ONLY)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,12 +22,16 @@ PC_DIR="${SCRIPT_DIR}"
 GEN="${PC_DIR}/gen"
 PY="${ROOT}/tools/emsdk/python/3.13.3_64bit/python.exe"
 [ -x "${PY}" ] || PY="python"
-GCC="${MC_GCC:-/c/Users/david/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin/gcc.exe}"
+MINGW_BIN="/c/Users/david/AppData/Local/Microsoft/WinGet/Packages/BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe/mingw64/bin"
+GCC="${MC_GCC:-${MINGW_BIN}/gcc.exe}"
+OBJCOPY="${MC_OBJCOPY:-${MINGW_BIN}/objcopy.exe}"
+STRIP="${MC_STRIP:-${MINGW_BIN}/strip.exe}"
+PROD_PY="${MC_PROD_PY:-python}"
 export TMPDIR="${ROOT}/build/tmp"
 export TMP="${TMPDIR}" TEMP="${TMPDIR}"
 mkdir -p "${TMPDIR}"
 
-if [[ "${1:-}" == "clean" ]]; then rm -rf "${PC_DIR}/obj" "${PC_DIR}/obj_dev"; fi
+if [[ "${1:-}" == "clean" ]]; then rm -rf "${PC_DIR}/obj" "${PC_DIR}/obj_dev" "${PC_DIR}/obj_prod" "${GEN}/prod_blob.bin"; fi
 
 # 1) GL/EGL loader (generated from webgl2_backend.c + gl3.h)
 "${PY}" "${ROOT}/tools/gen_pc_gl.py" "${ROOT}/web_target/runtime/nvn/webgl2_backend.c" \
@@ -141,16 +147,31 @@ while IFS= read -r line; do LIFTED_SRCS+=("${line}"); done < <(find "${ROOT}/bui
 JOBS="${PC_JOBS:-12}"
 
 build_variant() {
-  local mode="$1" OBJ LOG OUT VFLAGS=()
+  local mode="$1" OBJ LOG OUT VFLAGS=() extra_objs=()
   if [[ "${mode}" == "dev" ]]; then
     OBJ="${PC_DIR}/obj_dev"
     LOG="${ROOT}/build/tmp/build_pc_dev.log"
     OUT="${MC_PC_OUT:-${PC_DIR}/mc_dev.exe}"
     VFLAGS=(-DMC_DEV_BUILD=1)
+  elif [[ "${mode}" == "prod" ]]; then
+    OBJ="${PC_DIR}/obj_prod"
+    LOG="${ROOT}/build/tmp/build_pc_prod.log"
+    OUT="${MC_PC_OUT:-${PC_DIR}/mc_production.exe}"
+    VFLAGS=(-DMC_PROD_SINGLE=1)
   else
     OBJ="${PC_DIR}/obj"
     LOG="${ROOT}/build/tmp/build_pc.log"
     if [[ -n "${MC_PC_ONLY:-}" && -n "${MC_PC_OUT:-}" ]]; then OUT="${MC_PC_OUT}"; else OUT="${PC_DIR}/mc.exe"; fi
+  fi
+  local srcs=("${SOURCES[@]}")
+  if [[ "${mode}" == "prod" ]]; then
+    srcs+=("${PC_DIR}/src/pc_prod.c")
+    local blob="${GEN}/prod_blob.bin"
+    echo "[pc:prod] packing embedded encrypted data..."
+    "${PROD_PY}" "${ROOT}/tools/pc_make_prod.py" "${ROOT}" "${PC_DIR}" "${blob}" || return 1
+    mkdir -p "${OBJ}"
+    ( cd "${GEN}" && "${OBJCOPY}" -I binary -O pe-x86-64 -B i386:x86-64 prod_blob.bin "${OBJ}/prod_blob.o" ) || return 1
+    extra_objs+=("${OBJ}/prod_blob.o")
   fi
   mkdir -p "${OBJ}"
   : > "${LOG}"
@@ -166,9 +187,9 @@ build_variant() {
       return 1
     fi
   }
-  echo "[pc:${mode}] compiling ${#SOURCES[@]} runtime objects + ${#LIFTED_SRCS[@]} lifted sources..."
+  echo "[pc:${mode}] compiling ${#srcs[@]} runtime objects + ${#LIFTED_SRCS[@]} lifted sources..."
   local objs=() running=0
-  for src in "${SOURCES[@]}"; do
+  for src in "${srcs[@]}"; do
     local base="$(basename "${src}" .c)" obj
     case "${src}" in
       */tools/external/*) obj="${OBJ}/$(basename "$(dirname "$(dirname "${src}")")")_${base}.o" ;;
@@ -204,13 +225,19 @@ build_variant() {
   fi
   mkdir -p "$(dirname "${OUT}")"
   echo "[pc:${mode}] linking ${OUT}..."
-  "${GCC}" -O2 -static "${objs[@]}" -o "${OUT}" \
+  local linkflags=()
+  # Release build is a GUI app: no empty console window opens next to the game.
+  if [[ "${mode}" != "dev" ]]; then linkflags+=(-mwindows); fi
+  "${GCC}" -O2 -static "${linkflags[@]}" "${objs[@]}" "${extra_objs[@]}" -o "${OUT}" \
     -lwinmm -luser32 -lgdi32 -lws2_32 -lshlwapi -liphlpapi -lwinhttp >> "${LOG}" 2>&1
   local rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     echo "[pc:${mode}] LINK FAILED (rc=${rc}); see ${LOG}" >&2
     tail -n 25 "${LOG}" >&2
     return 1
+  fi
+  if [[ "${mode}" == "prod" ]]; then
+    "${STRIP}" --strip-all "${OUT}" >> "${LOG}" 2>&1 || true
   fi
   echo "[pc:${mode}] built ${OUT} ($(du -h "${OUT}" | cut -f1))"
 }
@@ -220,5 +247,6 @@ if [[ -n "${MC_PC_ONLY:-}" ]]; then
 else
   build_variant dev || exit 1
   build_variant rel || exit 1
+  build_variant prod || exit 1
 fi
 ls -la "${PC_DIR}"/*.dll 2>/dev/null | sed 's/^/[pc] /'

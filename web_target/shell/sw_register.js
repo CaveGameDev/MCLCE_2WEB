@@ -184,10 +184,16 @@
     }
     try {
       var probe = fetch('romfs/NX/NXProductCodes.bin', { headers: { 'Range': 'bytes=0-3' }, cache: 'no-store' });
-      // An answer produced by the service worker (X-MC-SW header) does not count
-      // as native server support: the worker must stay in control then.
+      // The host is usable without the service worker when it answers the probe
+      // with real game bytes: 206 Partial Content (Range support) or 200 with a
+      // non-HTML type (loose RomFS files, Range ignored; mc_fs slices client
+      // side).  An answer produced by the service worker (X-MC-SW) or an SPA
+      // HTML fallback does not count, so the worker must stay in control then.
       probe.then(function (r) {
-        decide(r.status !== 206 || r.headers.get('X-MC-SW') === '1');
+        var ct = (r.headers.get('content-type') || '').toLowerCase();
+        var real = (r.status === 206) ||
+                   (r.status === 200 && ct.indexOf('text/html') < 0);
+        decide(!real || r.headers.get('X-MC-SW') === '1');
       }, function () { decide(true); });
       setTimeout(function () { decide(true); }, 1500);
     } catch (e) { decide(true); }

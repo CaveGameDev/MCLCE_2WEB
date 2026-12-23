@@ -24,7 +24,7 @@ set -euo pipefail
 # Environment:
 #   OUT_DIR, OPT_LEVEL (-O2 default), INITIAL_MEMORY (512 MiB),
 #   MAXIMUM_MEMORY (4 GiB), STACK_SIZE (1 MiB), USE_PTHREADS (1),
-#   PTHREAD_POOL_SIZE (16), PRELOAD_ROMFS (0), PRELOAD_EXEFS (1), OFFSCREEN_FRAMEBUFFER (1), OFFSCREEN_CANVAS (0),
+#   PTHREAD_POOL_SIZE (64), PRELOAD_ROMFS (0), PRELOAD_EXEFS (1), OFFSCREEN_FRAMEBUFFER (1), OFFSCREEN_CANVAS (0),
 #   LIFTED_JOBS (parallel lifted-C compile jobs, default 8)
 #   ASSERTIONS (0), EXIT_RUNTIME (0), EXTRA_EMCC_FLAGS
 #
@@ -39,7 +39,7 @@ INITIAL_MEMORY="${INITIAL_MEMORY:-536870912}"   # 512 MiB
 MAXIMUM_MEMORY="${MAXIMUM_MEMORY:-4294967296}"  # 4 GiB (wasm32 limit)
 STACK_SIZE="${STACK_SIZE:-1048576}"             # 1 MiB
 USE_PTHREADS="${USE_PTHREADS:-1}"
-PTHREAD_POOL_SIZE="${PTHREAD_POOL_SIZE:-16}"
+PTHREAD_POOL_SIZE="${PTHREAD_POOL_SIZE:-64}"
 PRELOAD_ROMFS="${PRELOAD_ROMFS:-0}"
 PRELOAD_EXEFS="${PRELOAD_EXEFS:-1}"
 ASSERTIONS="${ASSERTIONS:-0}"
@@ -144,7 +144,7 @@ COMMON_FLAGS=(
   -sMAX_WEBGL_VERSION=2
   -sMIN_WEBGL_VERSION=2
   -sFULL_ES3=1
-  -sEXPORTED_FUNCTIONS='["_main","_mc_input_set_state","_mc_input_reset_state","_mc_input_poll","_mc_audio_bridge_head_ptr","_mc_audio_bridge_available","_mc_audio_bridge_consume","_mc_audio_bridge_ring_ptr","_mc_audio_bridge_w_ptr","_mc_audio_bridge_r_ptr","_mc_audio_bridge_ring_frames","_mc_audio_get_sample_rate","_mc_audio_queued_frames","_mc_save_flush","_mc_save_restored_count"]'
+  -sEXPORTED_FUNCTIONS='["_main","_mc_input_set_state","_mc_input_reset_state","_mc_input_poll","_mc_audio_bridge_head_ptr","_mc_audio_bridge_available","_mc_audio_bridge_consume","_mc_audio_bridge_ring_ptr","_mc_audio_bridge_w_ptr","_mc_audio_bridge_r_ptr","_mc_audio_bridge_ring_frames","_mc_audio_get_sample_rate","_mc_audio_queued_frames","_mc_save_flush","_mc_save_restored_count","_mc_swkbd_web_out_ptr","_mc_swkbd_web_submit"]'
   -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","HEAPU8","HEAPF32","HEAP32","HEAP16","getValue","setValue","lengthBytesUTF8","stringToUTF8"]'
   "${PTHREAD_FLAGS[@]}"
   -I"${SCRIPT_DIR}/stubs"

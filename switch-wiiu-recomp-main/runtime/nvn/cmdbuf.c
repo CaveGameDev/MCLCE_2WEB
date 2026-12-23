@@ -6142,7 +6142,19 @@ NVN_FN(nvnCommandBufferDrawElementsIndirect) { note_draw(cbx_of_c(c)); record_in
 NVN_FN(nvnCommandBufferMultiDrawArraysIndirectCount)   { (void)c; }
 NVN_FN(nvnCommandBufferMultiDrawElementsIndirectCount) { (void)c; }
 NVN_FN(nvnCommandBufferDrawTransformFeedback)          { (void)c; }
-NVN_FN(nvnCommandBufferDrawTexture)                    { (void)c; }
+NVN_FN(nvnCommandBufferDrawTexture) {
+    NvnCmdBufEx *cbx = cbx_of_c(c);
+    note_draw(cbx);
+    CmdRec *r = record_int(c, CMD_DRAW_TEXTURE, 32u);
+    float *dst = (float *)r->extra;
+    uint64_t dga = c->x[2], sga = c->x[3];
+    const uint8_t *dp = dga ? c->mem + (uint32_t)dga : NULL;
+    const uint8_t *sp = sga ? c->mem + (uint32_t)sga : NULL;
+    for (int i = 0; i < 4; i++) {
+        dst[i]     = dp ? le_ldf32(dp + (uint32_t)i * 4u) : 0.0f;
+        dst[4 + i] = sp ? le_ldf32(sp + (uint32_t)i * 4u) : 0.0f;
+    }
+}
 NVN_FN(nvnCommandBufferDispatchCompute) {
     NvnCmdBufEx *cbx = cbx_of_c(c);
     dedup_reset(cbx);

@@ -315,10 +315,13 @@ int pc_input_poll_raw(int32_t *raw) {
         s_prev_cx = mx; s_prev_cy = my;
 
         if (ui) {
-            // Move the game's pointer directly with mouse motion (no stick, no
-            // snapping).  The virtual position starts at the game's pointer.
+            // Mouse drives the GUI pointer: mc_input writes the mouse position
+            // over the game's pointer state after the screen update, so the
+            // slot snap does not pull it while the mouse is in use.  The
+            // virtual position starts at the game's drawn cursor.
             extern int mc_input_cursor_get(float *x, float *y);
-            extern void mc_input_cursor_set(float x, float y);
+            extern void mc_ui_mouse_set(float x, float y);
+            extern void mc_ui_mouse_off(void);
             if (!s_ui_active) {
                 float gx = 640.0f, gy = 360.0f;
                 if (mc_input_cursor_get(&gx, &gy)) { s_ui_x = gx; s_ui_y = gy; }
@@ -330,12 +333,15 @@ int pc_input_poll_raw(int32_t *raw) {
                 s_ui_y += (float)dy;
                 if (s_ui_x < 0.0f) s_ui_x = 0.0f; else if (s_ui_x > 1279.0f) s_ui_x = 1279.0f;
                 if (s_ui_y < 0.0f) s_ui_y = 0.0f; else if (s_ui_y > 719.0f) s_ui_y = 719.0f;
-                mc_input_cursor_set(s_ui_x, s_ui_y);
             }
+            // No stick input while the mouse drives the pointer.
+            raw[2] = 0; raw[3] = 0;
+            mc_ui_mouse_set(s_ui_x, s_ui_y);
             // Keep the camera still while the GUI is open.
             s_look_pend_x = 0.0; s_look_pend_y = 0.0;
             s_look_t0 = -1.0; s_look_rx = 0.0; s_look_ry = 0.0;
         } else {
+            if (s_ui_active) { extern void mc_ui_mouse_off(void); mc_ui_mouse_off(); }
             s_ui_active = 0;
             // Mouse look: accumulate pixel deltas from the recentred cursor.
             if (dx || dy) {

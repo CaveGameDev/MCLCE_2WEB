@@ -145,8 +145,14 @@ extern void pc_input_wheel_add(int delta);   /* pc_input.c */
 static LRESULT CALLBACK pc_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CLOSE:
-        g_quit = 1;
-        DestroyWindow(h);
+        // Hide the window at once, then let the game loop run its normal
+        // shutdown (flush saves, stop threads, close GL) instead of cutting
+        // the loop off here and losing pending save writes.
+        ShowWindow(h, SW_HIDE);
+        {
+            extern void wiiu_platform_exit_wiiu(void);
+            wiiu_platform_exit_wiiu();
+        }
         return 0;
     case WM_DESTROY:
         g_quit = 1;

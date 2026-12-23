@@ -316,6 +316,92 @@ void mc_input_cursor_set(float x, float y) {
     *lx = x + ox; *ly = y + oy;
 }
 
+// Mouse-driven GUI pointer.  The game keeps the GUI pointer position in a
+// float pair inside the container screen object (the cursor node's local
+// x/y).  The screen update (f_15e411c) writes that pair every frame from the
+// stick, including the slot-centre snap; the cursor node update (f_144e340)
+// then copies it to the visible cursor.  While the mouse drives the pointer we
+// write the mouse position over that pair at the start of f_144ad48 (after
+// f_15e411c, before f_144e340).  This skips the snap only while the mouse is
+// driving; the game's own stick and snap logic is unchanged otherwise.
+static int s_ui_mouse_on = 0;
+static float s_ui_mouse_sx = 640.0f, s_ui_mouse_sy = 360.0f;
+static unsigned int s_screen_obj = 0;
+static unsigned int s_state_off = 0;
+static unsigned int s_state_scan_tick = 0;
+
+// Called at the start of f_15e411c with its screen object pointer.
+void mc_ui_screen_hook(unsigned long long this_ga) {
+    unsigned int t = (unsigned int)(uint32_t)this_ga;
+    if (t != s_screen_obj) { s_screen_obj = t; s_state_off = 0; }
+}
+
+static unsigned int ui_state_slot(unsigned int o, float lx, float ly) {
+    if (s_state_off) return s_screen_obj ? (s_screen_obj + s_state_off) : 0;
+    uint32_t kx = 0, ky = 0;
+    memcpy(&kx, &lx, 4u);
+    memcpy(&ky, &ly, 4u);
+    // Fast path: the pair is inside the screen object.
+    if (s_screen_obj) {
+        for (unsigned int off = 0; off < 0x1000u; off += 4u) {
+            unsigned int ga = s_screen_obj + off;
+            if (ga == o + 0x34u || ga == o + 0x4cu) continue;
+            const volatile uint32_t *q = (const volatile uint32_t *)g_ptr(ga);
+            if (q[0] == kx && q[1] == ky) {
+                s_state_off = off;
+#ifdef MC_DEV_BUILD
+                fprintf(stderr, "[uidbg] cursor state=0x%08x (screen+0x%x)\n", ga, off);
+#endif
+                return ga;
+            }
+        }
+    }
+    // Fallback: heap scan, at most once every 240 calls (not every frame).
+    if ((s_state_scan_tick++ % 240u) != 0u) return 0;
+    for (unsigned int ga = 0x10000000u; ga < 0x22000000u; ga += 4u) {
+        if (ga == o + 0x34u || ga == o + 0x4cu) continue;
+        const volatile uint32_t *q = (const volatile uint32_t *)g_ptr(ga);
+        if (q[0] == kx && q[1] == ky) {
+#ifdef MC_DEV_BUILD
+            fprintf(stderr, "[uidbg] cursor state=0x%08x (heap)\n", ga);
+#endif
+            if (s_screen_obj && ga > s_screen_obj) s_state_off = ga - s_screen_obj;
+            return ga;
+        }
+    }
+    return 0;
+}
+
+void mc_ui_mouse_set(float sx, float sy) {
+    s_ui_mouse_on = 1;
+    s_ui_mouse_sx = sx;
+    s_ui_mouse_sy = sy;
+}
+
+void mc_ui_mouse_off(void) {
+    s_ui_mouse_on = 0;
+    s_state_off = 0;
+    s_screen_obj = 0;
+}
+
+// Called at the start of f_144ad48: after the screen update and before the
+// cursor node update.
+void mc_ui_mouse_after(void) {
+    if (!s_ui_mouse_on) return;
+    unsigned int o = cursor_obj();
+    if (!o) return;
+    const volatile float *lf = (const volatile float *)g_ptr(o + 0x34u);
+    const volatile float *wf = (const volatile float *)g_ptr(o + 0x4cu);
+    float lx = lf[0], ly = lf[1];
+    float ox = wf[0] - lx, oy = wf[1] - ly;
+    if (!(ox > -2000.0f && ox < 2000.0f && oy > -2000.0f && oy < 2000.0f)) { ox = 0.0f; oy = 0.0f; }
+    unsigned int st = ui_state_slot(o, lx, ly);
+    if (!st) return;
+    volatile float *p = (volatile float *)g_ptr(st);
+    p[0] = s_ui_mouse_sx - ox;
+    p[1] = s_ui_mouse_sy - oy;
+}
+
 // 1 when the game shows a menu/inventory GUI, 0 during gameplay.  This is
 // the game's screen-open flag in the main module's data area (checked against
 // pause menu and inventory dumps).

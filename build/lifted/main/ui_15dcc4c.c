@@ -11147,6 +11147,7 @@ L_15e6490:;
 }
 void f_15e411c(Cpu *c) {
     FN_ENTER(0x15e411cull);
+    { extern void mc_ui_screen_hook(unsigned long long); mc_ui_screen_hook(c->x[0]); }
     TAIL_CALL(f_15e411c_c0(c));
 }
 void f_15e6498(Cpu *c) {

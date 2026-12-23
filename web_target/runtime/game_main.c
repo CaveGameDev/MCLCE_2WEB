@@ -432,7 +432,11 @@ static uint64_t s_pump_frames = 0;
 static uint64_t s_pump_max = 0;
 static double   s_pump_timeout = 0.0;
 
+static int s_shutdown_done = 0;
+
 static void runner_shutdown_and_exit(void) {
+    if (s_shutdown_done) { emscripten_force_exit(0); return; }
+    s_shutdown_done = 1;
     LOG("[boot] runner exiting at +%.3fs (pumps=%llu, main_done=%d, presents=%llu)\n",
         boot_elapsed_s(), (unsigned long long)s_pump_frames, (int)kernel_main_finished(),
         (unsigned long long)g_nvn_presents);
@@ -577,6 +581,19 @@ int main(int argc, char **argv) {
     s_pump_timeout = timeout_s;
     s_pump_frames = 0;
     emscripten_set_main_loop_arg(runner_pump_cb, NULL, 0, 1);
+#if defined(MC_PC_TARGET)
+    // Fallback for any loop exit that bypassed runner_shutdown_and_exit:
+    // stop threads and flush save data before the process leaves.
+    if (!s_shutdown_done) {
+        s_shutdown_done = 1;
+        LOG("[boot] window closed; flushing saves and stopping\n");
+        kernel_stop_threads();
+        if (game_hot_hle_t22_render_smp_shutdown) game_hot_hle_t22_render_smp_shutdown();
+        if (nvn_wiiu_shutdown) nvn_wiiu_shutdown();
+        backend_shutdown();
+        wiiu_log_flush();
+    }
+#endif
     return 0;
 #else
     uint64_t frames = 0;

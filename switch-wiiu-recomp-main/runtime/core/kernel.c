@@ -584,9 +584,10 @@ static void init_core_sched(void) {
 }
 
 static bool sched_pinned(const KThread *t) {
-#if defined(MC_PC_TARGET)
-    // PC target: do not serialize guest threads on an emulated core. The host
-    // has many real cores. A guest thread that spins without an SVC would
+#if defined(MC_PC_TARGET) || defined(MC_WEB_TARGET)
+    // PC and web targets: do not serialize guest threads on an emulated core.
+    // The host has many real cores (on web, one OS thread per guest thread in
+    // the pthread pool). A guest thread that spins without an SVC would
     // otherwise hold the emulated core and starve all same-mask workers
     // (seen during world load and save-and-quit). Let every guest thread run
     // on its own host thread; guest mutexes/conds still do the sync.

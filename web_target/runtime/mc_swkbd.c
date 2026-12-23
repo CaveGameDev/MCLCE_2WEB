@@ -25,6 +25,12 @@
 #include "hle_registry.h"
 #include "rt.h"
 
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+#include <pthread.h>
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+
 #define SWKBD_RES_CANCELED 0x29Fu
 
 static void swkbd_copy_u16(uint64_t ga, uint32_t off, uint32_t len,
@@ -46,6 +52,44 @@ static size_t swkbd_u16_len(const uint16_t *s, size_t cap)
     size_t n = 0;
     while (n < cap && s[n]) n++;
     return n;
+}
+
+static size_t swkbd_u16_to_utf8(const uint16_t *u16, size_t max_chars,
+                                char *out, size_t outcap)
+{
+    if (!out || outcap == 0) return 0;
+    size_t o = 0, n = swkbd_u16_len(u16, max_chars);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t cp = u16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1u < n) {
+            uint32_t lo = u16[i + 1u];
+            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                i++;
+            } else cp = '?';
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) cp = '?';
+        if (cp < 0x80u) {
+            if (o + 2u > outcap) break;
+            out[o++] = (char)cp;
+        } else if (cp < 0x800u) {
+            if (o + 3u > outcap) break;
+            out[o++] = (char)(0xC0u | (cp >> 6));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            if (o + 4u > outcap) break;
+            out[o++] = (char)(0xE0u | (cp >> 12));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            if (o + 5u > outcap) break;
+            out[o++] = (char)(0xF0u | (cp >> 18));
+            out[o++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[o++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[o++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[o] = 0;
+    return o;
 }
 
 static void swkbd_clear_and_write(uint64_t ptr_ga, uint64_t buf_sz,
@@ -103,7 +147,7 @@ static void swkbd_clear_and_write(uint64_t ptr_ga, uint64_t buf_sz,
     }
 }
 
-#ifdef MC_DEV_BUILD
+#if defined(MC_DEV_BUILD) || (defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__))
 static size_t swkbd_utf8_to_u16(const char *s, uint16_t *dst, size_t cap)
 {
     size_t n = 0;
@@ -131,6 +175,120 @@ static size_t swkbd_utf8_to_u16(const char *s, uint16_t *dst, size_t cap)
     }
     dst[n] = 0;
     return n;
+}
+#endif
+
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+// Browser dialog bridge.  ShowKeyboard runs on the guest worker thread, so the
+// worker posts a request to the page main runtime thread (which owns the DOM),
+// shows the HTML dialog, and blocks on a futex until the page calls back into
+// _mc_swkbd_web_submit().  Text crosses the boundary as UTF-8 in shared wasm
+// memory (g_swkbd_web_init / g_swkbd_web_out).
+#define SWKBD_WEB_BUF 1536u
+static char g_swkbd_web_hdr[256];
+static char g_swkbd_web_init[SWKBD_WEB_BUF];
+static char g_swkbd_web_out[SWKBD_WEB_BUF];
+static volatile int g_swkbd_web_done = 0;
+static volatile int g_swkbd_web_ok = 0;
+static volatile int g_swkbd_web_max = 32;
+static pthread_mutex_t g_swkbd_web_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+EM_JS(int, swkbd_web_js_show, (int hp, int ip, int maxlen), {
+    try {
+        if (typeof window === 'undefined' || !window.MCSwkbd ||
+            typeof window.MCSwkbd.show !== 'function') return 0;
+        return window.MCSwkbd.show(UTF8ToString(hp), UTF8ToString(ip), maxlen,
+            function (ok, text) {
+                try {
+                    var M = window.Module || window.MCModule || null;
+                    if (!M) return;
+                    var ptr = (typeof M._mc_swkbd_web_out_ptr === 'function')
+                        ? M._mc_swkbd_web_out_ptr() : 0;
+                    var s = (text === null || text === undefined) ? '' : String(text);
+                    var bytes = [];
+                    try {
+                        var enc = new TextEncoder().encode(s);
+                        for (var i = 0; i < enc.length; i++) bytes.push(enc[i]);
+                    } catch (e1) {
+                        for (var j = 0; j < s.length; j++) bytes.push(s.charCodeAt(j) & 0x7f);
+                    }
+                    var len = Math.min(bytes.length, 1535);
+                    if (ptr && M.HEAPU8) {
+                        for (var k = 0; k < len; k++) M.HEAPU8[ptr + k] = bytes[k];
+                        M.HEAPU8[ptr + len] = 0;
+                    }
+                    if (typeof M._mc_swkbd_web_submit === 'function') {
+                        M._mc_swkbd_web_submit(ok ? 1 : 0, len);
+                    }
+                } catch (e2) {}
+            });
+    } catch (e) { return 0; }
+});
+
+static void swkbd_web_wake(int ok)
+{
+    __atomic_store_n(&g_swkbd_web_ok, ok, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_swkbd_web_done, 1, __ATOMIC_RELEASE);
+    emscripten_futex_wake((void *)&g_swkbd_web_done, 1);
+}
+
+static void swkbd_web_on_main(void *arg)
+{
+    (void)arg;
+    int shown = swkbd_web_js_show((int)(uintptr_t)g_swkbd_web_hdr,
+                                  (int)(uintptr_t)g_swkbd_web_init,
+                                  g_swkbd_web_max);
+    if (!shown) swkbd_web_wake(0);
+}
+
+EMSCRIPTEN_KEEPALIVE int mc_swkbd_web_out_ptr(void)
+{
+    return (int)(uintptr_t)g_swkbd_web_out;
+}
+
+EMSCRIPTEN_KEEPALIVE void mc_swkbd_web_submit(int ok, int len)
+{
+    if (len < 0) len = 0;
+    if (len >= (int)sizeof g_swkbd_web_out) len = (int)sizeof g_swkbd_web_out - 1;
+    g_swkbd_web_out[len] = 0;
+    swkbd_web_wake(ok ? 1 : 0);
+}
+
+static int swkbd_web_show(const char *header, const char *initial, int max_chars,
+                          char *out, size_t outcap)
+{
+    if (emscripten_is_main_runtime_thread()) return -1;
+    if (max_chars < 0) max_chars = 0;
+    if (max_chars > 500) max_chars = 500;
+    pthread_mutex_lock(&g_swkbd_web_mtx);
+    size_t i = 0;
+    if (header) {
+        for (; header[i] && i + 1 < sizeof g_swkbd_web_hdr; i++) g_swkbd_web_hdr[i] = header[i];
+    }
+    g_swkbd_web_hdr[i] = 0;
+    i = 0;
+    if (initial) {
+        for (; initial[i] && i + 1 < sizeof g_swkbd_web_init; i++) g_swkbd_web_init[i] = initial[i];
+    }
+    g_swkbd_web_init[i] = 0;
+    g_swkbd_web_out[0] = 0;
+    g_swkbd_web_max = max_chars;
+    __atomic_store_n(&g_swkbd_web_done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_swkbd_web_ok, 0, __ATOMIC_RELEASE);
+    emscripten_async_run_in_main_runtime_thread(EM_FUNC_SIG_VI, swkbd_web_on_main, NULL);
+    while (!__atomic_load_n(&g_swkbd_web_done, __ATOMIC_ACQUIRE)) {
+        emscripten_futex_wait((void *)&g_swkbd_web_done, 0, 100.0);
+    }
+    int ok = __atomic_load_n(&g_swkbd_web_ok, __ATOMIC_ACQUIRE);
+    if (out && outcap) {
+        size_t n = 0;
+        if (ok) {
+            while (g_swkbd_web_out[n] && n + 1 < outcap) { out[n] = g_swkbd_web_out[n]; n++; }
+        }
+        out[n] = 0;
+    }
+    pthread_mutex_unlock(&g_swkbd_web_mtx);
+    return ok ? 1 : 0;
 }
 #endif
 
@@ -328,7 +486,41 @@ static void hle_swkbd_show(Cpu *c)
     } else
 #endif
     {
-#if defined(MC_PC_TARGET)
+#if defined(__EMSCRIPTEN__) && defined(__EMSCRIPTEN_PTHREADS__)
+        uint16_t hdr[65];
+        memset(hdr, 0, sizeof hdr);
+        if (arg_ga) swkbd_copy_u16(arg_ga, 0x24, 64, hdr, 64);
+        char hdr_utf8[256];
+        swkbd_u16_to_utf8(hdr, 64, hdr_utf8, sizeof hdr_utf8);
+        if (hdr_utf8[0] == 0) {
+            const char *def = "Enter text";
+            size_t dl = strlen(def);
+            if (dl >= sizeof hdr_utf8) dl = sizeof hdr_utf8 - 1;
+            memcpy(hdr_utf8, def, dl);
+            hdr_utf8[dl] = 0;
+        }
+        char init_utf8[SWKBD_WEB_BUF];
+        swkbd_u16_to_utf8(initial, 500, init_utf8, sizeof init_utf8);
+        char out_utf8[SWKBD_WEB_BUF];
+        int wr = swkbd_web_show(hdr_utf8, init_utf8, max_chars, out_utf8, sizeof out_utf8);
+        if (wr > 0) {
+            swkbd_utf8_to_u16(out_utf8, result, 500);
+            if (swkbd_u16_len(result, 500) > (size_t)max_chars) result[max_chars] = 0;
+            ok = 1;
+        } else if (wr == 0) {
+            ok = 0;
+        } else {
+            // Called on the main runtime thread (no blocking dialog possible):
+            // keep the initial text as before.
+            memcpy(result, initial, sizeof initial);
+            ok = initial[0] != 0;
+        }
+#ifdef MC_DEV_BUILD
+        LOG("[swkbd] ShowKeyboard max=%d utf8=%u initial_len=%u -> %s %u chars\n",
+            max_len, (unsigned)use_utf8, (unsigned)init_len,
+            ok ? "entered" : "cancelled", (unsigned)swkbd_u16_len(result, 500));
+#endif
+#elif defined(MC_PC_TARGET)
         SwkbdUi *ui = (SwkbdUi *)calloc(1, sizeof *ui);
         if (ui) {
             uint16_t hdr[65];
@@ -351,13 +543,18 @@ static void hle_swkbd_show(Cpu *c)
                 ok ? "entered" : "cancelled", (unsigned)swkbd_u16_len(result, 500));
 #endif
             free(ui);
-        } else
-#endif
+        } else {
+            // No host dialog available: keep the initial text.
+            memcpy(result, initial, sizeof initial);
+            ok = initial[0] != 0;
+        }
+#else
         {
             // No host dialog available: keep the initial text.
             memcpy(result, initial, sizeof initial);
             ok = initial[0] != 0;
         }
+#endif
     }
 
     if (!ok) {

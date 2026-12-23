@@ -1182,6 +1182,7 @@ NVN_FN(nvnTextureFlushTexels) {
     if (!t || !t->addr) return;
     uint64_t sz = texture_storage_size(t);
     if (sz) backend_pool_written(t->addr, sz);
+    backend_texture_written(t);
 }
 NVN_FN(nvnTextureInvalidateTexels)     { (void)c; }
 

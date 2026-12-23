@@ -7111,56 +7111,62 @@ static bool save_queue_can_coalesce_locked(const char *path, int k) {
     return true;
 }
 
+#if defined(MC_PC_TARGET)
+// PC: commit straight to disk on the calling thread.  No async queue, so a
+// save is on disk when the game's Commit returns, and exit cannot lose or
+// stall on pending save jobs.
+static void pc_commit_save_sync(const char *path, SaveBuf *sb, bool deleted) {
+    wiiu_mutex_lock(g_save_mtx);
+    save_rcache_invalidate_locked(path);
+    save_rcache_check_pressure_locked();
+    uint64_t gen = ++g_save_gen;
+    SaveOverlayEntry *ov = save_overlay_find_locked(path, true);
+    if (ov) {
+        save_buf_release_locked(ov->buf);
+        ov->deleted      = deleted;
+        ov->disk_pending = false;
+        ov->size         = deleted ? 0u : (sb ? sb->size : 0u);
+        ov->gen          = gen;
+        ov->buf          = deleted ? NULL : save_buf_retain(sb);
+    }
+    wiiu_mutex_unlock(g_save_mtx);
+
+    SaveJob job;
+    memset(&job, 0, sizeof job);
+    snprintf(job.path, sizeof job.path, "%s", path);
+    job.deleted = deleted;
+    job.size    = deleted ? 0u : (sb ? sb->size : 0u);
+    job.gen     = gen;
+    job.buf     = sb;
+    if (!commit_save_job_disk(&job))
+        LOG("[save] PC direct commit failed for %s\n", path);
+
+    wiiu_mutex_lock(g_save_mtx);
+    for (int i = 0; i < SAVE_OVERLAY_MAX; i++) {
+        if (g_save_ov[i].used && g_save_ov[i].gen == gen &&
+            strcmp(g_save_ov[i].path, job.path) == 0) {
+            save_buf_release_locked(g_save_ov[i].buf);
+            g_save_ov[i].buf = NULL;
+            g_save_ov[i].size = 0;
+            g_save_ov[i].disk_pending = false;
+            g_save_ov[i].used = false;
+            break;
+        }
+    }
+    save_buf_release_locked(job.buf);
+    wiiu_mutex_unlock(g_save_mtx);
+}
+#endif
+
 // Takes ownership of 1 reference to immutable `sb` (raw or SaveLz4Buf + SaveCryptParams).
 static void save_enqueue_commit_sb(const char *path, SaveBuf *sb) {
     save_store_init();
     size_t size = sb ? sb->size : 0u;
 
 #if defined(MC_PC_TARGET)
-    // PC target: write the file straight to disk on the calling thread, like the
-    // log file does (plain fopen/fwrite/fflush/fclose). No async queue, no exit
-    // flush wait, so saves land at once and Exit Game cannot stall on the queue.
-    {
-        wiiu_mutex_lock(g_save_mtx);
-        save_rcache_invalidate_locked(path);
-        save_rcache_check_pressure_locked();
-        uint64_t gen = ++g_save_gen;
-        SaveOverlayEntry *ov = save_overlay_find_locked(path, true);
-        if (ov) {
-            save_buf_release_locked(ov->buf);
-            ov->deleted      = false;
-            ov->disk_pending = false;
-            ov->size         = size;
-            ov->gen          = gen;
-            ov->buf          = save_buf_retain(sb);
-        }
-        wiiu_mutex_unlock(g_save_mtx);
-
-        SaveJob job;
-        memset(&job, 0, sizeof job);
-        snprintf(job.path, sizeof job.path, "%s", path);
-        job.size = size;
-        job.gen  = gen;
-        job.buf  = sb;
-        bool ok = commit_save_job_disk(&job);
-        if (!ok) LOG("[save] PC direct commit failed for %s\n", path);
-
-        wiiu_mutex_lock(g_save_mtx);
-        for (int i = 0; i < SAVE_OVERLAY_MAX; i++) {
-            if (g_save_ov[i].used && g_save_ov[i].gen == gen &&
-                strcmp(g_save_ov[i].path, job.path) == 0) {
-                save_buf_release_locked(g_save_ov[i].buf);
-                g_save_ov[i].buf = NULL;
-                g_save_ov[i].size = 0;
-                g_save_ov[i].disk_pending = false;
-                g_save_ov[i].used = false;
-                break;
-            }
-        }
-        save_buf_release_locked(job.buf);
-        wiiu_mutex_unlock(g_save_mtx);
-        return;
-    }
+    (void)size;
+    pc_commit_save_sync(path, sb, false);
+    return;
 #endif
 
     wiiu_mutex_lock(g_save_mtx);
@@ -7218,6 +7224,51 @@ static void save_enqueue_commit_sb(const char *path, SaveBuf *sb) {
 static void save_enqueue_commit_ex(const char *path, uint8_t *owned_data,
                                    const uint8_t *src_data, size_t size, bool deleted) {
     save_store_init();
+#if defined(MC_PC_TARGET)
+    {
+        SaveBuf *pc_sb = NULL;
+        if (!deleted && size > 0) {
+            uint8_t *payload = owned_data;
+            if (!payload) {
+                payload = (uint8_t *)malloc(size);
+                if (payload) {
+                    if (src_data) memcpy(payload, src_data, size);
+                    else memset(payload, 0, size);
+                }
+            }
+            if (payload) {
+                pc_sb = (SaveBuf *)calloc(1, sizeof *pc_sb);
+                if (pc_sb) {
+                    pc_sb->refs      = 1u;
+                    pc_sb->size      = size;
+                    pc_sb->ram_bytes = size;
+                    pc_sb->data      = payload;
+                } else {
+                    free(payload);
+                }
+            }
+        } else {
+            free(owned_data);
+        }
+        if (!deleted && size > 0 && !pc_sb) {
+            // OOM fallback: write straight from the caller's buffer.
+            const uint8_t *raw = owned_data ? owned_data : src_data;
+            if (raw) {
+                SaveJob job;
+                memset(&job, 0, sizeof job);
+                snprintf(job.path, sizeof job.path, "%s", path);
+                job.size = size;
+                job.raw_data = (uint8_t *)raw;
+                if (!commit_save_job_disk(&job))
+                    LOG("[save] PC direct commit failed for %s\n", path);
+            }
+            free(owned_data);
+            return;
+        }
+        pc_commit_save_sync(path, pc_sb, deleted);
+        return;
+    }
+#endif
 
     SaveBuf *sb = NULL;
     if (!deleted && size > 0) {
@@ -7341,6 +7392,22 @@ static void save_enqueue_commit_owned(const char *path, uint8_t *owned_data, siz
 static void save_enqueue_commit_disk_ex(const char *path, const char *stage_path,
                                         size_t size, bool exact_size, bool zero_fill) {
     save_store_init();
+#if defined(MC_PC_TARGET)
+    save_rcache_invalidate_path(path);
+    {
+        SaveJob job;
+        memset(&job, 0, sizeof job);
+        snprintf(job.path, sizeof job.path, "%s", path);
+        if (stage_path && stage_path[0])
+            snprintf(job.stage_path, sizeof job.stage_path, "%s", stage_path);
+        job.stage_exact_size = exact_size;
+        job.zero_fill        = zero_fill;
+        job.size             = size;
+        if (!commit_save_job_disk(&job))
+            LOG("[save] PC direct disk commit failed for %s\n", path);
+    }
+    return;
+#endif
     // Ensure no earlier queued job for this path is still racing on <path>.acnh.stage
     wiiu_mutex_lock(g_save_mtx);
     bool need_flush = false;

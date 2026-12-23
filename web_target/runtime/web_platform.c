@@ -283,7 +283,22 @@ void wiiu_fast_mutex_init(WiiuFastMutex *m, const char *name) {
 }
 void wiiu_fast_mutex_lock(WiiuFastMutex *m) {
     volatile uint32_t *p = (volatile uint32_t *)&m->opaque[0];
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    if (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u) return;
+    if (emscripten_is_main_runtime_thread()) {
+        while (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) != 0u) sched_yield();
+        return;
+    }
+    for (;;) {
+        for (int i = 0; i < 32; i++) {
+            if (__atomic_load_n(p, __ATOMIC_RELAXED) == 0u) break;
+        }
+        if (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u) return;
+        emscripten_futex_wait((void *)p, 1u, 2.0);
+    }
+#else
     while (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) != 0u) wiiu_thread_yield();
+#endif
 }
 bool wiiu_fast_mutex_trylock(WiiuFastMutex *m) {
     volatile uint32_t *p = (volatile uint32_t *)&m->opaque[0];
@@ -292,6 +307,9 @@ bool wiiu_fast_mutex_trylock(WiiuFastMutex *m) {
 void wiiu_fast_mutex_unlock(WiiuFastMutex *m) {
     volatile uint32_t *p = (volatile uint32_t *)&m->opaque[0];
     __atomic_store_n(p, 0u, __ATOMIC_RELEASE);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    emscripten_futex_wake((void *)p, 1);
+#endif
 }
 
 WiiuMutex *wiiu_mutex_create(void) {
@@ -431,7 +449,17 @@ void wiiu_thread_join(WiiuThread *t) {
 #endif
     free(t);
 }
-void wiiu_thread_yield(void) { sched_yield(); }
+void wiiu_thread_yield(void) {
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    // Workers are real OS threads scheduled by the browser; calling into the
+    // JS sched_yield only drains the worker's Emscripten event queue (slow)
+    // and does not give another guest thread a turn.  Main runtime thread
+    // still yields to the page event loop.
+    if (emscripten_is_main_runtime_thread()) sched_yield();
+#else
+    sched_yield();
+#endif
+}
 int wiiu_current_core(void) { return WIIU_CORE_MAIN; }
 
 void wiiu_prof_frame_begin(void) {}
@@ -444,11 +472,29 @@ void wiiu_prof_frame_end(void) {}
 static volatile uint32_t s_atomic_locks[64];
 void wiiu_atomic_lock(uint32_t bucket) {
     volatile uint32_t *p = &s_atomic_locks[bucket & 63u];
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    if (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u) return;
+    if (emscripten_is_main_runtime_thread()) {
+        while (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) != 0u) sched_yield();
+        return;
+    }
+    for (;;) {
+        for (int i = 0; i < 32; i++) {
+            if (__atomic_load_n(p, __ATOMIC_RELAXED) == 0u) break;
+        }
+        if (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) == 0u) return;
+        emscripten_futex_wait((void *)p, 1u, 2.0);
+    }
+#else
     while (__atomic_exchange_n(p, 1u, __ATOMIC_ACQUIRE) != 0u) wiiu_thread_yield();
+#endif
 }
 void wiiu_atomic_unlock(uint32_t bucket) {
     volatile uint32_t *p = &s_atomic_locks[bucket & 63u];
     __atomic_store_n(p, 0u, __ATOMIC_RELEASE);
+#if defined(__EMSCRIPTEN_PTHREADS__)
+    emscripten_futex_wake((void *)p, 1);
+#endif
 }
 
 // Runtime bridge hooks expected by cpu_atomics.c (ACNH acnh_rt.rpl normally).

@@ -246,6 +246,13 @@ static struct {
     GLint     u_flip_y;
     float     cas_sharpness;
 
+    // Built-in NVN DrawTexture pipeline (textured rectangle blit)
+    GLuint    drawtex_prog;
+    GLint     dt_u_rect;
+    GLint     dt_u_uv;
+    GLint     dt_u_tex;
+    GLint     dt_u_alpha;
+
     // Sync / frame tracking
     volatile uint64_t fence_seq;
     volatile uint64_t batch_submit_seq;
@@ -996,6 +1003,39 @@ static const char *k_fallback_fs =
     "    o_color = vColor;\n"
     "}\n";
 
+// DrawTexture: one textured rectangle (fullscreen triangle, rect in NDC).
+// u_rect = (x0, y0, x1, y1) in NDC; u_uv = (u0, v0, u1, v1); u_alpha = (func, ref).
+static const char *k_drawtex_vs =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform vec4 u_rect;\n"
+    "out vec2 v_c;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+    "    v_c = p;\n"
+    "    gl_Position = vec4(mix(u_rect.x, u_rect.z, p.x), mix(u_rect.y, u_rect.w, p.y), 0.0, 1.0);\n"
+    "}\n";
+
+static const char *k_drawtex_fs =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "uniform sampler2D u_tex;\n"
+    "uniform vec4 u_uv;\n"
+    "uniform vec4 u_alpha;\n"
+    "in vec2 v_c;\n"
+    "out vec4 frag_color;\n"
+    "void main() {\n"
+    "    vec4 c = texture(u_tex, vec2(mix(u_uv.x, u_uv.z, v_c.x), mix(u_uv.y, u_uv.w, v_c.y)));\n"
+    "    if (u_alpha.x > 0.5) {\n"
+    "        float mca = c.a, mcf = u_alpha.x, mcr = u_alpha.y;\n"
+    "        bool mcok = mcf < 1.5 ? false : (mcf < 2.5 ? mca < mcr : (mcf < 3.5 ? abs(mca - mcr) < (0.5 / 255.0) :\n"
+    "            (mcf < 4.5 ? mca <= mcr : (mcf < 5.5 ? mca > mcr : (mcf < 6.5 ? abs(mca - mcr) >= (0.5 / 255.0) :\n"
+    "            (mcf < 7.5 ? mca >= mcr : true))))));\n"
+    "        if (!mcok) discard;\n"
+    "    }\n"
+    "    frag_color = c;\n"
+    "}\n";
+
 static void wgl2_init_present_pipeline(void) {
     static const float fs_tri[12] = {
         -1.0f, -1.0f, 0.0f, 0.0f,
@@ -1021,6 +1061,13 @@ static void wgl2_init_present_pipeline(void) {
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (const void *)(2 * sizeof(float)));
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
+    g_gl2.drawtex_prog = wgl2_link_program(k_drawtex_vs, k_drawtex_fs, "draw_texture");
+    if (g_gl2.drawtex_prog) {
+        g_gl2.dt_u_rect  = glGetUniformLocation(g_gl2.drawtex_prog, "u_rect");
+        g_gl2.dt_u_uv    = glGetUniformLocation(g_gl2.drawtex_prog, "u_uv");
+        g_gl2.dt_u_tex   = glGetUniformLocation(g_gl2.drawtex_prog, "u_tex");
+        g_gl2.dt_u_alpha = glGetUniformLocation(g_gl2.drawtex_prog, "u_alpha");
+    }
     wgl2_attr_sig_reset();
 }
 
@@ -2768,6 +2815,24 @@ static void wgl2_bind_resources(Wgl2Program *wp) {
                 NvnTexEntry *te = &((NvnTexEntry *)R.tex_pool->entries)[tid];
                 if (te && te->tex) {
                     wt = wgl2_ensure_tex(te->tex);
+#ifdef MC_DEV_BUILD
+                    if (wt) {
+                        static uint64_t s_tseen[96][2];
+                        static int s_ntseen;
+                        int f = 0;
+                        for (int ti = 0; ti < s_ntseen; ti++)
+                            if (s_tseen[ti][0] == (uint64_t)(uintptr_t)te->tex && s_tseen[ti][1] == te->tex->addr) { f = 1; break; }
+                        if (!f && s_ntseen < 96) {
+                            s_tseen[s_ntseen][0] = (uint64_t)(uintptr_t)te->tex;
+                            s_tseen[s_ntseen][1] = te->tex->addr;
+                            s_ntseen++;
+                            LOG("[gl2t] bind %ux%u fmt=0x%x view=%u unit=%d addr=0x%llx\n",
+                                (unsigned)te->tex->width, (unsigned)te->tex->height, (unsigned)te->tex->format,
+                                (unsigned)(te->has_view ? (te->view.setmask & 7u) : 0u), unit,
+                                (unsigned long long)te->tex->addr);
+                        }
+                    }
+#endif
                     if (wt) {
                         if (wt->dirty || !wt->allocated) {
                             /* wgl2_upload_tex binds on the active unit: do it on unit 0
@@ -4064,6 +4129,106 @@ static void wgl2_copy_t2t(const CmdRec *r) {
     R.rt_dirty = true;
 }
 
+// NVN DrawTexture: draw one textured rectangle into the bound color target.
+// Record layout: x[0] = texture handle (tex id low 20 bits, sampler id next 12),
+// extra = dst rect (x0,y0,x1,y1) then src rect (x0,y0,x1,y1), guest pixels.
+static void wgl2_draw_texture(const CmdRec *r) {
+    if (!g_gl2.initialized || !g_gl2.drawtex_prog) return;
+    if (r->size < (uint32_t)(sizeof(CmdRec) + 32u)) return;
+    uint64_t h = r->x[0];
+    uint32_t tid = (uint32_t)(h & 0xFFFFFull);
+    uint32_t sid = (uint32_t)((h >> 20) & 0xFFFull);
+    NvnTexture *tex = NULL;
+    if (R.tex_pool && R.tex_pool->entries && (int)tid < R.tex_pool->count) {
+        NvnTexEntry *te = &((NvnTexEntry *)R.tex_pool->entries)[tid];
+        if (te) tex = te->tex;
+    }
+    if (!tex) return;
+    Wgl2Tex *wt = wgl2_ensure_tex(tex);
+    if (!wt) return;
+    if (wt->gl_target != GL_TEXTURE_2D) {
+        wgl2_log_once(16u, "DrawTexture on a non-2D texture ignored");
+        return;
+    }
+    if (wt->dirty || !wt->allocated) {
+        wgl2_activate_unit(0);
+        wgl2_upload_tex(tex, wt);
+    }
+    float rc[8];
+    memcpy(rc, r->extra, 32u);
+    float dx0 = rc[0], dy0 = rc[1], dx1 = rc[2], dy1 = rc[3];
+    float sx0 = rc[4], sy0 = rc[5], sx1 = rc[6], sy1 = rc[7];
+#ifdef MC_DEV_BUILD
+    {
+        static unsigned s_dt_logs;
+        if (s_dt_logs < 400u) {
+            s_dt_logs++;
+            NvnTexture *dt = R.rt_n > 0 ? R.rt_color[0] : NULL;
+            LOG("[gl2dt] #%u tex=%ux%u fmt=0x%x addr=0x%llx dst=(%.1f,%.1f,%.1f,%.1f) src=(%.1f,%.1f,%.1f,%.1f) rt=%dx%d dsttex=%p(%ux%u fmt=0x%x) blend=%u alpha=%u/%.3f cm=0x%x\n",
+                s_dt_logs, (unsigned)wt->width, (unsigned)wt->height, (unsigned)tex->format,
+                (unsigned long long)tex->addr, (double)dx0, (double)dy0, (double)dx1, (double)dy1,
+                (double)sx0, (double)sy0, (double)sx1, (double)sy1, g_gl2.rt_w, g_gl2.rt_h,
+                (void *)dt, dt ? (unsigned)dt->width : 0u, dt ? (unsigned)dt->height : 0u, dt ? (unsigned)dt->format : 0u,
+                (unsigned)(R.color_state[0] & 1u), (unsigned)R.color_state[2], (double)R.alpha_ref, (unsigned)(R.channel_mask & 0xFu));
+        }
+    }
+#endif
+    if (!(dx1 > dx0) || !(dy1 > dy0) || !(sx1 > sx0) || !(sy1 > sy0)) return;
+    int rt_w = g_gl2.rt_w > 0 ? g_gl2.rt_w : g_gl2.canvas_w;
+    int rt_h = g_gl2.rt_h > 0 ? g_gl2.rt_h : g_gl2.canvas_h;
+    if (rt_w <= 0 || rt_h <= 0) return;
+    float tw = (float)(wt->width ? wt->width : 1u);
+    float th = (float)(wt->height ? wt->height : 1u);
+    bool yflip = (g_nvn_window_origin != 0u);
+    float x0n = 2.0f * dx0 / (float)rt_w - 1.0f;
+    float x1n = 2.0f * dx1 / (float)rt_w - 1.0f;
+    float y0n, y1n, v0, v1;
+    if (yflip) {
+        // NVN row y is stored at GL row (rt_h - y).
+        y0n = 1.0f - 2.0f * dy1 / (float)rt_h;   // bottom of the rect
+        y1n = 1.0f - 2.0f * dy0 / (float)rt_h;   // top of the rect
+        v0 = sy1 / th;                            // sampled at the rect bottom
+        v1 = sy0 / th;
+    } else {
+        y0n = 2.0f * dy0 / (float)rt_h - 1.0f;
+        y1n = 2.0f * dy1 / (float)rt_h - 1.0f;
+        v0 = sy0 / th;
+        v1 = sy1 / th;
+    }
+    GLuint smp = 0;
+    if (R.smp_pool && R.smp_pool->entries && (int)sid < R.smp_pool->count) {
+        NvnSamplerDesc *sd = &((NvnSamplerDesc *)R.smp_pool->entries)[sid];
+        Wgl2Sampler *ws = (Wgl2Sampler *)sd->backend;
+        if (ws) smp = ws->gl_id;
+    }
+
+    wgl2_apply_gl_state();
+    if (g_gl2.cur_fbo == 0 && R.rt_n == 0 && !R.rt_depth) return;
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_STENCIL_TEST);
+
+    wgl2_activate_unit(0);
+    glBindTexture(GL_TEXTURE_2D, wt->gl_id);
+    glBindSampler(0, smp);
+    wgl2_use_program(g_gl2.drawtex_prog);
+    glUniform4f(g_gl2.dt_u_rect, x0n, y0n, x1n, y1n);
+    glUniform4f(g_gl2.dt_u_uv, sx0 / tw, v0, sx1 / tw, v1);
+    glUniform4f(g_gl2.dt_u_alpha, (float)((R.color_state[2] != 0u && R.color_state[2] != 8u) ? R.color_state[2] : 0u), R.alpha_ref, 0.0f, 0.0f);
+    glUniform1i(g_gl2.dt_u_tex, 0);
+    glBindVertexArray(0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    wgl2_cap_chk_err("draw_tex");
+    g_gl2.st_draws++;
+
+    // Texture binding, program and GL state shadows changed outside the draw path.
+    g_gl2.cur_prog = 0u;
+    glUseProgram(0u);
+    wgl2_tex_units_reset();
+    wgl2_gls_reset();
+}
+
 static void wgl2_downsample(const CmdRec *r) {
     wgl2_gls_reset();
     if (!g_gl2.initialized) return;
@@ -4746,9 +4911,11 @@ static void wgl2_replay_list(uint64_t handle, int depth) {
             if (r->x[1]) g_st32(r->x[1], (uint32_t)r->x[0]);
             break;
         }
+        case CMD_DRAW_TEXTURE:
+            wgl2_draw_texture((const CmdRec *)p);
+            break;
         case CMD_DISCARD_COLOR:
         case CMD_DISCARD_DEPTH_STENCIL:
-        case CMD_DRAW_TEXTURE:
         case CMD_RESOLVE_DEPTH:
             break;
         case CMD_NOP:

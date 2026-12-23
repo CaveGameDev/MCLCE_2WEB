@@ -725,6 +725,24 @@
     var bridges = await loadBridgeList();
     for (var i = 0; i < bridges.length; i++) await loadScript(bridges[i]);
     applyKeybinds();
+    // Hosts that cannot store a 110 MiB recomp.wasm (# Cloudflare Pages 25 MiB
+    // limit) ship recomp.wasm.gz instead.  Decompress it into Module.wasmBinary
+    // when it exists; otherwise Emscripten fetches recomp.wasm normally.
+    if (typeof DecompressionStream === 'function' && typeof fetch === 'function') {
+      try {
+        setStatus('Loading recomp.wasm', 6);
+        var wz = await fetch('recomp.wasm.gz', { cache: 'no-store' });
+        var wct = (wz.headers && wz.headers.get('content-type')) || '';
+        if (wz.ok && /gzip|octet-stream/.test(wct) && wz.body && wz.body.pipeThrough) {
+          var wbin = await new Response(wz.body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+          if (wbin && wbin.byteLength > 8) Module.wasmBinary = wbin;
+        } else if (wz.body) {
+          try { await wz.body.cancel(); } catch (eW2) {}
+        }
+      } catch (eW) {
+        try { console.warn('[shell] recomp.wasm.gz load failed: ' + (eW && eW.message ? eW.message : eW)); } catch (eW2) {}
+      }
+    }
     setStatus('Loading recomp.js', 8);
     var ok = await loadScript('recomp.js');
     if (!ok) showError('Load failed', 'Could not load recomp.js. Did build_wasm.sh finish?');

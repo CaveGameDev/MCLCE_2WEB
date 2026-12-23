@@ -363,6 +363,11 @@ async function fetchChunkPiece(ci, rs, re, ciSize) {
   return null;
 }
 
+// 0 = host Range support unknown, 1 = supports Range, 2 = ignores Range
+// (e.g. Cloudflare Pages / `python -m http.server`).  Remembering 2 avoids a
+// doomed network round-trip for every small guest read.
+var hostRangeState = 0;
+
 // Returns { body: ReadableStream } for archive bytes [off, off+len-1], or
 // { bytes: Uint8Array } when the host has no Range support (Cache Storage
 // fallback), or null when the archive is not available.
@@ -381,14 +386,20 @@ async function archiveBody(off, len) {
   var cs = ch.chunk_size;
   var first = Math.floor(off / cs);
   var last = Math.floor((off + len - 1) / cs);
+  if (hostRangeState === 2) {
+    var cached = await readChunkedArchive(off, len);
+    return cached ? { bytes: cached } : null;
+  }
   var b0 = chunkPieceBounds(first, first, last, off, len);
   var firstBody = await fetchChunkPiece(first, b0.rs, b0.re, b0.size);
   if (!firstBody) {
     // Host ignores Range (e.g. `python -m http.server`): cache chunks and read
-    // from Cache Storage.
+    // from memory / Cache Storage.
+    hostRangeState = 2;
     var bytes = await readChunkedArchive(off, len);
     return bytes ? { bytes: bytes } : null;
   }
+  hostRangeState = 1;
   if (first === last) return { body: firstBody };
   var curReader = firstBody.getReader();
   var nextCi = first + 1;
@@ -400,7 +411,13 @@ async function archiveBody(off, len) {
         if (nextCi > last) { controller.close(); return; }
         var b = chunkPieceBounds(nextCi, first, last, off, len);
         var nb = await fetchChunkPiece(nextCi, b.rs, b.re, b.size);
-        if (!nb) { controller.error(new Error('client.data chunk ' + nextCi + ' read failed')); return; }
+        if (!nb) {
+          hostRangeState = 2;
+          var piece = await readChunkedArchive(off, len);
+          if (piece) controller.enqueue(piece); else controller.error(new Error('client.data chunk ' + nextCi + ' read failed'));
+          controller.close();
+          return;
+        }
         curReader = nb.getReader();
         nextCi++;
       }
@@ -444,6 +461,32 @@ var CD_CHUNK = 4 * 1024 * 1024;
 var cdCacheP = null;
 var cdReadyP = null;
 var cdPieceP = {};
+// In-memory LRU of archive chunk bytes (avoids reading 25 MiB from Cache
+// Storage on every small guest read).  Total stays bounded (~128 MiB).
+var cdMem = new Map();
+var cdMemBytes = 0;
+var CD_MEM_MAX = 128 * 1024 * 1024;
+function cdMemGet(ci) {
+  if (!cdMem.has(ci)) return null;
+  var p = cdMem.get(ci);
+  cdMem.delete(ci);
+  cdMem.set(ci, p);
+  return p;
+}
+function cdMemPut(ci, p) {
+  cdMem.set(ci, p);
+  p.then(function (u8) {
+    if (!u8) return;
+    cdMemBytes += u8.length;
+    while (cdMemBytes > CD_MEM_MAX && cdMem.size > 2) {
+      var k = cdMem.keys().next().value;
+      if (k === ci) { cdMem.delete(k); cdMem.set(k, p); break; }
+      var old = cdMem.get(k);
+      cdMem.delete(k);
+      old.then(function (o) { if (o) cdMemBytes -= o.length; }, function () {});
+    }
+  }, function () {});
+}
 
 function cdCache() {
   if (!cdCacheP) cdCacheP = caches.open('mc-client-data-v1').catch(function () { return null; });
@@ -501,36 +544,42 @@ async function ensureArchiveChunks() {
 // Chunk-file fallback: fetch each assets/client.data.NNN once, cache it, then
 // answer arbitrary archive reads from the cached chunk bytes.
 async function cachedChunk(ci) {
+  var mem = cdMemGet(ci);
+  if (mem) return await mem;
   var cache = await cdCache();
-  if (!cache) return null;
   var key = '/__mc_cd/chunk/' + ci;
-  try {
-    var hit = await cache.match(key);
-    if (hit) return new Uint8Array(await hit.arrayBuffer());
-  } catch (e) {}
-  if (!cdPieceP[ci]) {
-    cdPieceP[ci] = (async function () {
+  var p = (async function () {
+    if (cache) {
       try {
-        var res = await fetch('/' + chunkUrl(ci), { cache: 'no-store' });
-        if (!res.ok) return null;
-        var ch = clientChunks();
-        var cs = ch.chunk_size;
-        var want = Math.min(cs, ch.size - ci * cs);
-        var u8 = new Uint8Array(await res.arrayBuffer());
-        if (u8.length > want) u8 = u8.subarray(0, want);
+        var hit = await cache.match(key);
+        if (hit) return new Uint8Array(await hit.arrayBuffer());
+      } catch (e) {}
+    }
+    try {
+      var res = await fetch('/' + chunkUrl(ci), { cache: 'no-store' });
+      if (!res.ok) return null;
+      var ch = clientChunks();
+      var cs = ch.chunk_size;
+      var want = Math.min(cs, ch.size - ci * cs);
+      var u8 = new Uint8Array(await res.arrayBuffer());
+      if (u8.length > want) u8 = u8.subarray(0, want);
+      if (cache) {
         try {
           await cache.put(key, new Response(u8, {
             headers: { 'Content-Type': 'application/octet-stream' }
           }));
         } catch (e) {}
-        return u8;
-      } catch (e) {
-        cdPieceP[ci] = null;
-        return null;
       }
-    })();
-  }
-  return await cdPieceP[ci];
+      return u8;
+    } catch (e) {
+      return null;
+    }
+  })();
+  // One retry-safe shared entry: a failed load is dropped so a later read retries.
+  p.then(function (u8) { if (!u8) { cdMem.delete(ci); } }, function () { cdMem.delete(ci); });
+  cdMemPut(ci, p);
+  cdPieceP[ci] = p;
+  return await p;
 }
 
 async function readChunkedArchive(off, len) {
@@ -641,21 +690,32 @@ async function handle(req, url) {
     return new Response('not found', { status: 404, headers: isoHeaders('text/plain; charset=utf-8') });
   }
 
-  // Game data: network first (serve.py or prebuilt romfs/ folder); when the
-  // host has no such files (404/403) serve them from client.data.
+  // Game data: the packed client.data archive is authoritative (fast, and
+  // works on hosts whose SPA fallback answers missing /romfs paths with
+  // index.html instead of 404, e.g. Cloudflare Pages).  Loose files on the
+  // host are used only when the archive has no entry.
   if (p.indexOf('/romfs/') === 0 || p.indexOf('/exefs/') === 0) {
+    var spec = rangeHeader ? parseRangeSpec(rangeHeader) : null;
+    if (spec === 'multi') spec = null;
+    var idxA = await loadClientIndex();
+    var nameA = p.replace(/^\/+/, '');
+    if (idxA && idxA.files && idxA.files[nameA]) {
+      var arcA = await archiveFetch(p, spec, isHead);
+      if (arcA) return arcA;
+    }
     var netD = null;
     try { netD = await fetch(req); } catch (e) {}
-    if (netD && netD.status !== 404 && netD.status !== 403) {
+    var ctD = netD ? (netD.headers.get('content-type') || '').toLowerCase() : '';
+    var htmlFallback = !!(netD && netD.status === 200 && ctD.indexOf('text/html') >= 0 &&
+                          p.toLowerCase().indexOf('.html') < 0);
+    if (netD && netD.status !== 404 && netD.status !== 403 && !htmlFallback) {
       if (rangeHeader) return serveRangeRes(netD, req, url, rangeHeader);
       return rewrap(netD, p);
     }
     if (netD && netD.body) { try { await netD.body.cancel(); } catch (e) {} }
-    var spec = rangeHeader ? parseRangeSpec(rangeHeader) : null;
-    if (spec === 'multi') spec = null;
     var arc = await archiveFetch(p, spec, isHead);
     if (arc) return arc;
-    if (netD) return rewrap(netD, p);
+    if (netD && !htmlFallback) return rewrap(netD, p);
     return new Response('Not Found', { status: 404, headers: isoHeaders('text/plain; charset=utf-8') });
   }
 

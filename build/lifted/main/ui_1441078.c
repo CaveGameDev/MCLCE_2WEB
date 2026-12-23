@@ -11785,6 +11785,7 @@ L_144ace0:;
 }
 void f_144ad48(Cpu *c) {
     FN_ENTER(0x144ad48ull);
+    { extern void mc_ui_mouse_after(void); mc_ui_mouse_after(); }
 L_144ad48:;
     v_stp_p(c, 0x3d3fd09u);
     g_stp64_d(c, 0x57e74u);

@@ -12,6 +12,9 @@
 #include <dirent.h>
 
 #include "pc_fs_compat.h"
+#ifdef MC_PROD_SINGLE
+#include "pc_prod.h"
+#endif
 
 static char s_root[1024] = ".";
 static int  s_ready = 0;
@@ -62,6 +65,44 @@ int pc_fs_init(const char *exe_dir) {
     for (int i = 0; i < PCFS_MAX_CHUNKS; i++) { s_chunks[i] = NULL; s_chunks_size[i] = 0; }
 
     char path[1200];
+#ifdef MC_PROD_SINGLE
+    // Production build: file index and archive come from the embedded, lightly
+    // encrypted container; nothing is read from an assets folder.
+    const unsigned char *ibuf = NULL;
+    size_t ilen = 0;
+    if (pc_prod_get("index", &ibuf, &ilen)) {
+        size_t pos = 0;
+        while (pos < ilen) {
+            size_t e = pos;
+            while (e < ilen && ibuf[e] != '\n') e++;
+            char line[1024];
+            size_t ln = e - pos;
+            if (ln >= sizeof line) ln = sizeof line - 1;
+            memcpy(line, ibuf + pos, ln); line[ln] = 0;
+            unsigned long long off = 0, size = 0;
+            if (sscanf(line, "%llu %llu", &off, &size) == 2) {
+                const char *p = line;
+                for (int k = 0; k < 2; k++) { while (*p && *p != ' ') p++; while (*p == ' ') p++; }
+                size_t n = strlen(p);
+                while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r')) n--;
+                if (n > 0) {
+                    char nm[900];
+                    if (n >= sizeof nm) n = sizeof nm - 1;
+                    memcpy(nm, p, n); nm[n] = 0;
+                    index_add(nm, off, size);
+                }
+            }
+            pos = (e < ilen) ? e + 1 : e;
+        }
+        free((void *)ibuf);
+        qsort(s_entries, (size_t)s_nentries, sizeof *s_entries, entry_cmp);
+        s_disabled = (s_nentries == 0);
+    } else {
+        s_disabled = 1;
+    }
+    s_chunk_size = 25ull * 1024ull * 1024ull;
+    s_chunk_count = 1;
+#else
     snprintf(path, sizeof path, "%s/assets/index.txt", s_root);
     FILE *f = (fopen)(path, "r");
     if (f) {
@@ -104,6 +145,7 @@ int pc_fs_init(const char *exe_dir) {
     if (s_chunk_size == 0) s_chunk_size = 25ull * 1024ull * 1024ull;
     if (s_chunk_count <= 0) s_chunk_count = 1;
     if (s_chunk_count > PCFS_MAX_CHUNKS) s_chunk_count = PCFS_MAX_CHUNKS;
+#endif
 
     char save[1200];
     snprintf(save, sizeof save, "%s/save", s_root);
@@ -145,6 +187,11 @@ static FILE *chunk_file(int ci) {
     return f;
 }
 
+#ifdef MC_PROD_SINGLE
+static int archive_read(unsigned long long off, void *dst, unsigned long long len) {
+    return pc_prod_archive_read(off, dst, len);
+}
+#else
 static int archive_read(unsigned long long off, void *dst, unsigned long long len) {
     unsigned char *out = (unsigned char *)dst;
     while (len > 0) {
@@ -164,6 +211,7 @@ static int archive_read(unsigned long long off, void *dst, unsigned long long le
     }
     return 1;
 }
+#endif
 
 // ---- path mapping ----------------------------------------------------------
 // Returns 1 when the path is a virtual archive path (key filled), 0 for a real
