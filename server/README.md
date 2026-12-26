@@ -130,16 +130,30 @@ is active; the new code applies after it hibernates or that delay ends.
 ## Use it from the web page
 
 The page bridge `web_target/web/mc_net.js` reads the server address from, in
-order:
+order (first match wins):
 
 1. `?net=wss://switchserver.banditplaysyt222.workers.dev` in the page URL
+   (`?net=off` turns the relay off for that page load)
 2. `window.MC_NET_SERVER`
 3. `localStorage['mc_net.server']`
 4. `MCNet.setServer('wss://...')` in the console
+5. default: `wss://switchserver.banditplaysyt222.workers.dev` (the same Worker
+   the NEX bridge uses)
+
+The relay is on by default. The game's Pia traffic (NAT check, station probes)
+only flows when the client is in the room, so a page without the relay cannot
+join a world.
 
 Optional: `?room=myroom` (or `MCNet.setRoom('myroom')`) picks the room. For LAN
 testing, the server can also run on the same machine with `npx wrangler dev`
 (`ws://127.0.0.1:8787`).
+
+The page also asks for a username before the game boots (`shell/preboot.js`,
+same dialog as the in-game software keyboard). The name is stored in
+`localStorage['mc_player_name']` and is sent as the player name instead of
+"Player" (`web/mc_nex.js` -> `mc_nex_player_name()`). On PC the same prompt is
+shown before the game window opens (`mc_swkbd_prompt_player_name` sets
+`MC_NET_NAME`).
 
 ## Protocol
 

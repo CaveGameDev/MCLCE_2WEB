@@ -864,6 +864,18 @@ class NexHubCore {
     this.prunePlayers(Date.now());
     const rec = this.playerForSid(sid);
     if (rec) { rec.updated = Date.now(); return rec; }
+    // A previous session with the same wanted name that has no live connection
+    // (the game closed or the page reloaded) does not hold the name: the
+    // player gets the same name again instead of "Name-2".
+    const wanted = cleanNexPlayerName(wantName);
+    if (wanted) {
+      for (const old of [...this.players.values()]) {
+        if (old.sid === sid || old.name.toLowerCase() !== wanted.toLowerCase()) continue;
+        if (old.conn && !old.conn.closed) continue;
+        if (old.sid) { this.players.delete(old.sid); this.worldNames.delete(old.sid); }
+        if (old.pid && this.byPid.get(old.pid) === old.conn) this.byPid.delete(old.pid);
+      }
+    }
     const name = this.uniquePlayerName(wantName);
     const fresh = { sid: sid || '', name, idHex: nexPlayerIdHex(name), pid: 0, conn: null, presence: null, updated: Date.now() };
     if (sid) this.players.set(sid, fresh);

@@ -203,6 +203,7 @@ copy_shell() {
   mkdir -p "${OUT_DIR}/shell" "${OUT_DIR}/web"
   cp -f "${SCRIPT_DIR}/index.html" "${OUT_DIR}/index.html"
   cp -f "${SCRIPT_DIR}/shell/ui.js" "${OUT_DIR}/shell/ui.js"
+  cp -f "${SCRIPT_DIR}/shell/preboot.js" "${OUT_DIR}/shell/preboot.js"
   cp -f "${SCRIPT_DIR}/shell/ui.css" "${OUT_DIR}/shell/ui.css"
   rm -f "${OUT_DIR}/web/"*.js
   local bridges="["

@@ -35,6 +35,8 @@
 //   Slot 0 only (server config shared with the guest worker):
 //   0x040 u32 cfgMagic    JS->C: 'MCFG' (0x4746434D) when the origin is valid
 //   0x044 char origin[160] JS->C: NUL-terminated http(s) origin of the NEX server
+//   0x0E4 u32 nameMagic   JS->C: 'MCNM' (0x4D4E434D) when cfgName is valid
+//   0x0E8 char cfgName[24] JS->C: NUL-terminated player name from the preboot prompt
 //   0x100 TX ring data (cap 0x8000)
 //   0x10000 RX ring data (cap 0x8000)
 // Ring records: [u32 len][payload, zero-padded to 4 bytes].  Counters are
@@ -68,6 +70,10 @@ extern "C" {
 #define MC_NEX_OFF_CFG_MAGIC  0x040u
 #define MC_NEX_OFF_CFG_ORIGIN 0x044u
 #define MC_NEX_CFG_MAGIC      0x4746434Du
+#define MC_NEX_OFF_CFG_NAME_MAGIC 0x0E4u
+#define MC_NEX_OFF_CFG_NAME       0x0E8u
+#define MC_NEX_CFG_NAME_MAGIC     0x4D4E434Du
+#define MC_NEX_CFG_NAME_MAX       24u
 #define MC_NEX_CFG_ORIGIN_MAX 160u
 #define MC_NEX_OFF_TX_DATA  0x00100u
 #define MC_NEX_OFF_RX_DATA  0x10000u

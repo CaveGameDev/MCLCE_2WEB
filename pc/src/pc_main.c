@@ -13,6 +13,7 @@
 extern int mc_game_main(int argc, char **argv);
 extern void pc_net_start(void);
 extern void pc_net_stop(void);
+extern int mc_swkbd_prompt_player_name(char *out, int cap);
 
 static void strip_exe_dir(char *path) {
     char *slash = strrchr(path, '\\');
@@ -57,6 +58,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShow)
 #else
     pc_fs_init(exe_dir);
 #endif
+    // Preboot: username prompt (same dialog as the in-game swkbd "Enter text"
+    // dialog) before the game window opens. The name is this player's online
+    // identity (MC_NET_NAME); the game does not boot until one is entered.
+    // Cancel or closing the dialog exits without booting.
+    {
+        char pname[48];
+        if (!mc_swkbd_prompt_player_name(pname, sizeof pname)) return 0;
+        SetEnvironmentVariableA("MC_NET_NAME", pname);
+    }
     if (!pc_emu_init(exe_dir)) {
         MessageBoxA(NULL, "Failed to create the window.", "mc", MB_ICONERROR);
         return 1;

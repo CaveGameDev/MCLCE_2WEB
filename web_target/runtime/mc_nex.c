@@ -651,6 +651,28 @@ MC_NEX_KEEPALIVE const char *mc_nex_session_sid(void)
 
 MC_NEX_KEEPALIVE const char *mc_nex_player_name(void)
 {
+#if defined(__EMSCRIPTEN__)
+    // Name entered in the page preboot dialog (web/mc_nex.js publishes it into
+    // slot 0 of the shared mailbox).
+    if (nex_shm_load(MC_NEX_OFF_CFG_NAME_MAGIC) == MC_NEX_CFG_NAME_MAGIC) {
+        static char webname[MC_NEX_CFG_NAME_MAX];
+        int n = 0;
+        for (; n + 1 < (int)sizeof webname; n++) {
+            unsigned char ch = g_nex_shm[MC_NEX_OFF_CFG_NAME + n];
+            if (!ch) break;
+            webname[n] = (char)ch;
+        }
+        webname[n] = 0;
+        if (n > 0) return webname;
+    }
+#elif defined(MC_PC_TARGET)
+    // Name entered in the PC preboot dialog (mc_swkbd.c), kept as UTF-8.
+    {
+        extern const char *mc_swkbd_preboot_name(void);
+        const char *pn = mc_swkbd_preboot_name();
+        if (pn && *pn) return pn;
+    }
+#endif
     const char *n = getenv("MC_NET_NAME");
     return (n && *n) ? n : "Player";
 }

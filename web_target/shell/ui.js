@@ -722,6 +722,15 @@
         if (swGate === 'reload') return;
       } catch (e) {}
     }
+    // Preboot: ask for the username before anything boots. The game only
+    // starts after a name is entered; web/mc_nex.js gives it to the runtime.
+    if (window.MCPreboot && typeof window.MCPreboot.ask === 'function') {
+      try {
+        if (!window.MCPreboot.name()) setIndeterminate('Enter your username');
+        await window.MCPreboot.ask();
+        setIndeterminate('Loading');
+      } catch (eP) {}
+    }
     var bridges = await loadBridgeList();
     for (var i = 0; i < bridges.length; i++) await loadScript(bridges[i]);
     applyKeybinds();

@@ -31,10 +31,13 @@
     MAGIC: 0x000, VERSION: 0x004, STATUS: 0x008, OPEN_SEQ: 0x00C,
     CLOSE_SEQ: 0x010, TX_HEAD: 0x014, TX_TAIL: 0x018, RX_HEAD: 0x01C,
     RX_TAIL: 0x020, RX_DROP: 0x024, CFG_MAGIC: 0x040, CFG_ORIGIN: 0x044,
+    CFG_NAME_MAGIC: 0x0E4, CFG_NAME: 0x0E8,
     TX_DATA: 0x00100, RX_DATA: 0x10000
   };
   var CFG_MAGIC = 0x4746434D; // 'MCFG' in memory bytes
   var CFG_ORIGIN_MAX = 160;   // includes the NUL terminator
+  var CFG_NAME_MAGIC = 0x4D4E434D; // 'MCNM' in memory bytes
+  var CFG_NAME_MAX = 24;      // includes the NUL terminator
   var STATUS_IDLE = 0, STATUS_CONNECTING = 1, STATUS_OPEN = 2,
       STATUS_ERROR = 3, STATUS_CLOSED = 4;
 
@@ -48,6 +51,7 @@
 
   var cfg = { server: DEFAULT_SERVER, intervalMs: 4 };
   var lastOrigin = null;
+  var lastPlayerName = null;
   var slotStates = [];
   var notes = [];
   var tickTimer = 0;
@@ -100,6 +104,7 @@
     i32 = new Int32Array(buf, ptr, SHM_SIZE >> 2);
     attached = true;
     publishOrigin();
+    publishPlayerName();
     note('attached to mailbox at 0x' + ptr.toString(16));
     return true;
   }
@@ -124,6 +129,38 @@
     u8[OFF.CFG_ORIGIN + n] = 0;
     st32(OFF.CFG_MAGIC, CFG_MAGIC);
     lastOrigin = origin;
+  }
+
+  // Player name from the page preboot prompt (window.MCPreboot, shell/preboot.js).
+  // Published into slot 0 so the guest worker (mc_nex_player_name) and the
+  // worker friends directory use it instead of "Player".
+  function prebootPlayerName() {
+    try {
+      var P = page && page.MCPreboot;
+      if (!P || typeof P.name !== 'function') return '';
+      return String(P.name() || '').replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, 20);
+    } catch (e) { return ''; }
+  }
+
+  function publishPlayerName() {
+    if (!attached || !u8) return;
+    var name = prebootPlayerName();
+    if (name === lastPlayerName) return;
+    st32(OFF.CFG_NAME_MAGIC, 0);
+    var n = Math.min(name.length, CFG_NAME_MAX - 1);
+    var b = null;
+    try { b = new TextEncoder().encode(name); } catch (e) { b = null; }
+    if (b) {
+      n = Math.min(b.length, CFG_NAME_MAX - 1);
+      // Never cut a UTF-8 sequence in half (b[n] is the first byte left out).
+      while (n > 0 && n < b.length && (b[n] & 0xC0) === 0x80) n--;
+      for (var i = 0; i < n; i++) u8[OFF.CFG_NAME + i] = b[i];
+    } else {
+      for (var j = 0; j < n; j++) u8[OFF.CFG_NAME + j] = name.charCodeAt(j) & 255;
+    }
+    u8[OFF.CFG_NAME + n] = 0;
+    if (n > 0) st32(OFF.CFG_NAME_MAGIC, CFG_NAME_MAGIC);
+    lastPlayerName = name;
   }
 
   function refreshHeap() {
@@ -313,6 +350,7 @@
     }
     if (!refreshHeap()) return;
     publishOrigin();
+    publishPlayerName();
     for (var s = 0; s < SLOTS; s++) serviceSlot(s);
   }
 

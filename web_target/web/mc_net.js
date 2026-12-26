@@ -14,14 +14,17 @@
 //     network (ldn state 3) so other players can find it in Scan / Connect
 //
 // Server address (first match wins):
-//   ?net=wss://switchserver.<subdomain>.workers.dev   page URL
+//   ?net=wss://switchserver.<subdomain>.workers.dev   page URL (?net=off disables)
 //   window.MC_NET_SERVER
 //   localStorage['mc_net.server']
 //   MCNet.setServer('wss://...')
+//   DEFAULT_SERVER (the live worker; same server the NEX bridge uses)
 // Room: ?room=<id> | window.MC_NET_ROOM | localStorage['mc_net.room'] | 'default'
 //
-// With no server address the bridge stays offline (mc_net.c then behaves like
-// a lone console). Safe to load in Node: inert when there is no window/Module.
+// The UDP relay is on by default: the game's Pia traffic (NAT check, station
+// probes) only flows when the client is in the room, so joining a world fails
+// when the bridge stays offline. Safe to load in Node: inert when there is no
+// window/Module.
 
 (function (root) {
   'use strict';
@@ -59,8 +62,10 @@
   var dv = null;
   var u8 = null;
 
+  var DEFAULT_SERVER = 'wss://switchserver.banditplaysyt222.workers.dev';
+
   var cfg = {
-    server: '',
+    server: DEFAULT_SERVER,
     room: 'default',
     intervalMs: 8,
     retryMs: 3000,
@@ -626,22 +631,31 @@
   }
 
   function detectServer() {
-    var server = '';
+    var server = null; // null: no override given, keep DEFAULT_SERVER
     var room = '';
     try {
       if (page && page.location) {
         var q = new URLSearchParams(page.location.search || '');
-        if (q.get('net')) server = q.get('net');
+        if (q.has('net')) {
+          var v = String(q.get('net') || '').trim();
+          server = /^(off|none|0|local)$/i.test(v) ? '' : v;
+        }
         if (q.get('room')) room = q.get('room');
       }
     } catch (e) {}
-    try { if (!server && page && page.MC_NET_SERVER) server = String(page.MC_NET_SERVER); } catch (e1) {}
+    try { if ((server === null || server === undefined) && page && page.MC_NET_SERVER) server = String(page.MC_NET_SERVER); } catch (e1) {}
     try { if (!room && page && page.MC_NET_ROOM) room = String(page.MC_NET_ROOM); } catch (e2) {}
     try {
-      if (!server && page.localStorage) server = page.localStorage.getItem('mc_net.server') || '';
+      if ((server === null || server === undefined) && page.localStorage) {
+        var ls = page.localStorage.getItem('mc_net.server');
+        if (ls) server = ls;
+      }
       if (!room && page.localStorage) room = page.localStorage.getItem('mc_net.room') || '';
     } catch (e3) {}
-    if (server) cfg.server = String(server).trim();
+    if (server !== null && server !== undefined) {
+      server = String(server).trim();
+      cfg.server = /^(off|none|0|local)$/i.test(server) ? '' : server;
+    }
     if (room && /^[A-Za-z0-9_-]{1,24}$/.test(room)) cfg.room = room;
   }
 

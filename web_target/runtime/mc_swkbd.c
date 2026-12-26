@@ -440,6 +440,61 @@ static int swkbd_show_dialog(SwkbdUi *ui)
     CloseHandle(ui->done);
     return ui->ok;
 }
+
+// Player name entered in the preboot dialog (UTF-8), empty before the prompt.
+static char g_preboot_name[64];
+
+const char *mc_swkbd_preboot_name(void)
+{
+    return g_preboot_name[0] ? g_preboot_name : NULL;
+}
+
+// Preboot username prompt (called from pc_main.c before the game window opens):
+// the same dialog as the in-game software keyboard. Returns 1 and copies the
+// UTF-8 name to out (NUL terminated) after OK with a non-empty name. OK with
+// an empty field asks again. Cancel / window close returns 0: no name, so the
+// caller does not boot the game.
+int mc_swkbd_prompt_player_name(char *out, int cap)
+{
+    if (!out || cap <= 1) return 0;
+    out[0] = 0;
+    for (;;) {
+        SwkbdUi *ui = (SwkbdUi *)calloc(1, sizeof *ui);
+        if (!ui) return 0;
+        wcsncpy(ui->label, L"Enter your username", 95);
+        const char *prev = getenv("MC_NET_NAME");
+        if (prev && *prev) MultiByteToWideChar(CP_UTF8, 0, prev, -1, ui->initial, 500);
+        ui->max_chars = 20;
+        int ok = swkbd_show_dialog(ui);
+        int done = 0;
+        if (ok) {
+            char tmp[512];
+            tmp[0] = 0;
+            WideCharToMultiByte(CP_UTF8, 0, ui->result, -1, tmp, sizeof tmp, NULL, NULL);
+            char *s = tmp;
+            while (*s == ' ' || *s == '\t') s++;
+            size_t len = strlen(s);
+            while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+            // Fit the runtime mailbox field (23 UTF-8 bytes + NUL) as whole characters.
+            if (len > 23) {
+                len = 23;
+                while (len > 0 && ((unsigned char)s[len] & 0xC0) == 0x80) len--;
+                while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+            }
+            if (len > 0) {
+                if ((int)len >= cap) len = (size_t)cap - 1;
+                memcpy(out, s, len);
+                out[len] = 0;
+                snprintf(g_preboot_name, sizeof g_preboot_name, "%s", s);
+                done = 1;
+            }
+        }
+        free(ui);
+        if (done) return 1;
+        if (!ok) return 0;   // Cancel / close: no username, the game does not boot
+        // OK with an empty field: ask again.
+    }
+}
 #endif
 
 static void hle_swkbd_show(Cpu *c)
