@@ -366,6 +366,25 @@
     return false;
   }
 
+  // Fast save-commit watcher: fs_wiiu.c calls mc_save_notify_changed() after
+  // each successful commit (counter in wasm memory, visible across pthreads).
+  // When it changes, flush the /save mirror to localStorage + IndexedDB now.
+  function pollSaveChanges() {
+    var M = getModule();
+    if (!M) return 0;
+    var fnSeq = fnOf(M, '_mc_save_change_seq');
+    if (!fnSeq) return 0;
+    var seq = 0;
+    try { seq = fnSeq() >>> 0; } catch (e) { return 0; }
+    if (state.lastSaveSeq === undefined) { state.lastSaveSeq = seq; return 0; }
+    if (seq !== state.lastSaveSeq) {
+      state.lastSaveSeq = seq;
+      try { flushSave('commit'); } catch (e2) {}
+      return 1;
+    }
+    return 0;
+  }
+
   function logSaveRestoreOnce() {
     if (state.saveRestoredLogged) return;
     var M = getModule();
@@ -423,6 +442,15 @@
       try { if (state._audioRetry && state._audioRetry.unref) state._audioRetry.unref(); } catch (e3) {}
     }
 
+    // Save mirror: poll the wasm commit counter quickly so a world save is
+    // stored within ~0.7 s of the game's Commit (auto-persist stays as backup).
+    if (typeof setInterval === 'function') {
+      state._saveTimer = setInterval(function () {
+        try { pollSaveChanges(); } catch (e4) {}
+      }, 700);
+      try { if (state._saveTimer && state._saveTimer.unref) state._saveTimer.unref(); } catch (e5) {}
+    }
+
     // Audio unlock on first user gesture anywhere (ui.js also does this on the
     // canvas; this covers the drawer buttons / keyboard starts).
     if (page && typeof page.addEventListener === 'function') {
@@ -463,6 +491,8 @@
     state.audioTimer = 0;
     try { if (state._audioRetry) clearInterval(state._audioRetry); } catch (e4) {}
     state._audioRetry = 0;
+    try { if (state._saveTimer) clearInterval(state._saveTimer); } catch (e5) {}
+    state._saveTimer = 0;
   }
 
   // Explicit attach (used by auto-start and tests / ui.js hooks).
@@ -474,12 +504,144 @@
     return api;
   }
 
+  // ---------------------------------------------------------------------------
+  // SOFTWARE KEYBOARD (nn::swkbd ShowKeyboard)
+  // ---------------------------------------------------------------------------
+  // The guest worker calls window.MCSwkbd.show(header, initial, maxLength, cb).
+  // Text input keys are swallowed in capture phase so the game's input poller
+  // never sees the characters typed into this dialog.
+  var swkbd = { open: false, overlay: null, input: null, keyBlock: null, done: null };
+
+  function swkbdClose() {
+    try {
+      if (swkbd.keyBlock) {
+        page.removeEventListener('keydown', swkbd.keyBlock, true);
+        page.removeEventListener('keyup', swkbd.keyBlock, true);
+      }
+    } catch (e) {}
+    try { if (swkbd.overlay && swkbd.overlay.parentNode) swkbd.overlay.parentNode.removeChild(swkbd.overlay); } catch (e2) {}
+    swkbd.open = false;
+    swkbd.overlay = null;
+    swkbd.input = null;
+    swkbd.keyBlock = null;
+    var cb = swkbd.done;
+    swkbd.done = null;
+    try { if (page.MCInput && typeof page.MCInput.resume === 'function') page.MCInput.resume(); } catch (eP) {}
+    try { if (page.MCInput && typeof page.MCInput.focus === 'function') page.MCInput.focus(); } catch (e3) {}
+    return cb;
+  }
+
+  function swkbdSubmit() {
+    if (!swkbd.open) return;
+    var text = swkbd.input ? String(swkbd.input.value || '') : '';
+    text = text.replace(/[\r\n]+$/g, '');
+    if (swkbd.maxLength > 0 && text.length > swkbd.maxLength) text = text.slice(0, swkbd.maxLength);
+    var cb = swkbdClose();
+    if (cb) { try { cb(true, text); } catch (e) {} }
+  }
+
+  function swkbdCancel() {
+    if (!swkbd.open) return;
+    var cb = swkbdClose();
+    if (cb) { try { cb(false, ''); } catch (e) {} }
+  }
+
+  function swkbdShow(header, initial, maxLength, cb) {
+    try {
+      var doc = page && page.document;
+      if (!doc || !doc.body) return false;
+      if (swkbd.open) {
+        // A second request while one is open: cancel the old one first.
+        swkbdCancel();
+      }
+      var maxLen = (typeof maxLength === 'number' && maxLength > 0) ? Math.min(maxLength, 500) : 32;
+      var ov = doc.createElement('div');
+      ov.id = 'mc-swkbd';
+      var box = doc.createElement('div');
+      box.id = 'mc-swkbd-box';
+      var title = doc.createElement('div');
+      title.id = 'mc-swkbd-title';
+      title.textContent = (header && String(header).trim()) ? String(header) : 'Enter text';
+      var input = doc.createElement('input');
+      input.id = 'mc-swkbd-input';
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.autocapitalize = 'off';
+      input.spellcheck = false;
+      input.maxLength = maxLen;
+      input.value = (initial === null || initial === undefined) ? '' : String(initial);
+      var actions = doc.createElement('div');
+      actions.id = 'mc-swkbd-actions';
+      var okBtn = doc.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = 'mc-swkbd-btn';
+      okBtn.textContent = 'OK';
+      var cancelBtn = doc.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'mc-swkbd-btn';
+      cancelBtn.textContent = 'Cancel';
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      box.appendChild(title);
+      box.appendChild(input);
+      box.appendChild(actions);
+      ov.appendChild(box);
+      doc.body.appendChild(ov);
+
+      var block = function (ev) {
+        var k = ev.key || '';
+        var code = ev.code || '';
+        if (k === 'Enter' || code === 'Enter' || code === 'NumpadEnter') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          swkbdSubmit();
+          return;
+        }
+        if (k === 'Escape' || code === 'Escape') {
+          ev.preventDefault(); ev.stopImmediatePropagation();
+          swkbdCancel();
+          return;
+        }
+        // Stop the game input listeners from seeing this key; default text
+        // editing in the focused input still runs.
+        ev.stopImmediatePropagation();
+      };
+      page.addEventListener('keydown', block, true);
+      page.addEventListener('keyup', block, true);
+      var stopPtr = function (ev) { ev.stopPropagation(); };
+      ov.addEventListener('pointerdown', stopPtr);
+      ov.addEventListener('mousedown', stopPtr);
+      ov.addEventListener('touchstart', stopPtr, { passive: true });
+      okBtn.addEventListener('click', function (ev) { ev.preventDefault(); swkbdSubmit(); });
+      cancelBtn.addEventListener('click', function (ev) { ev.preventDefault(); swkbdCancel(); });
+
+      // MCInput's capture listeners are installed before this bridge, so a
+      // later capture listener cannot hide keys from the game.  Pause input
+      // instead (clears held keys and makes getState() return neutral).
+      try { if (page.MCInput && typeof page.MCInput.pause === 'function') page.MCInput.pause(); } catch (eP) {}
+      swkbd.open = true;
+      swkbd.overlay = ov;
+      swkbd.input = input;
+      swkbd.keyBlock = block;
+      swkbd.maxLength = maxLen;
+      swkbd.done = (typeof cb === 'function') ? cb : null;
+      try {
+        page.setTimeout(function () {
+          if (!swkbd.open || !swkbd.input) return;
+          try { swkbd.input.focus(); swkbd.input.select(); } catch (e4) {}
+        }, 20);
+      } catch (e5) { try { input.focus(); } catch (e6) {} }
+      return true;
+    } catch (e) { return false; }
+  }
+
   var api = {
     version: VERSION,
     attach: attach,
     start: startLoops,
     stop: stopLoops,
     tickInput: tickInput,
+    flushSave: flushSave,
+    pollSaveChanges: pollSaveChanges,
     tickAudio: tickAudio,
     drainAudioFallback: drainAudioFallback,
     flushSave: flushSave,
@@ -513,6 +675,14 @@
 
   if (page) {
     try { page.MCBridge = api; } catch (e) {}
+    try {
+      page.MCSwkbd = {
+        show: swkbdShow,
+        submit: swkbdSubmit,
+        cancel: swkbdCancel,
+        isOpen: function () { return swkbd.open; }
+      };
+    } catch (e) {}
   }
   // Hook early: ui.js already created window.Module before the bridge scripts
   // load, and recomp.js is loaded after us; wrap its onRuntimeInitialized now.
