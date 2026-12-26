@@ -111,10 +111,11 @@ the `NEXHUB` Durable Object:
   `?name=<hex>`): the host client sends this once when the game opens its
   session (`109/38` create or `109/11` app buffer update). The hub stores the
   name on the player record and the player's live sessions, and also puts it
-  in the session description when the game left that empty, so matchmake
-  replies to other clients carry the world name too. `GET` is 405, `OPTIONS`
-  is 204, an empty name is 400. The clients keep all hosting code; the Worker
-  only passes the name along.
+  in the session description when the game left that empty (also when the
+  post arrives before the `109/38` create), so matchmake replies to other
+  clients carry the world name too. `GET` is 405, `OPTIONS` is 204, an empty
+  name is 400, a body over 512 bytes is 413. The clients keep all hosting
+  code; the Worker only passes the name along.
 - How the clients find the name: `web_target/runtime/mc_save.c` notes the save
   id touched last (`mc_save_note_open`, called by `fs_wiiu.c`) and reads the
   UTF-32LE world name at offset 0 of `<save>/save_1/<id>.ext` (newest `.ext`

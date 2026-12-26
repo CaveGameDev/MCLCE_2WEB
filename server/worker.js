@@ -837,8 +837,17 @@ class NexHubCore {
   prunePlayers(now) {
     for (const [sid, p] of this.players) {
       if (p.conn && !p.conn.closed) continue;
-      if (now - p.updated > 120000) this.players.delete(sid);
+      if (now - p.updated > 120000) { this.players.delete(sid); this.worldNames.delete(sid); }
     }
+  }
+  // World name the host client announced for a player (POST /worldname): the
+  // name on the player record, else the name kept for its connection's sid.
+  announcedWorldName(pid) {
+    const rec = this.playerForPid(pid);
+    if (rec && rec.worldName) return cleanNexWorldName(rec.worldName) || '';
+    const conn = this.connFor(pid);
+    const bySid = conn && conn.sid ? this.worldNames.get(conn.sid) : '';
+    return cleanNexWorldName(bySid || '') || '';
   }
   uniquePlayerName(want) {
     const base = cleanNexPlayerName(want) || 'Player';
@@ -984,12 +993,25 @@ class NexHubCore {
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers });
     if (request.method !== 'POST') return new Response('method not allowed\n', { status: 405, headers });
     const sid = cleanSid(url.searchParams.get('sid'));
-    let name = cleanNexWorldName(await request.text());
+    if (parseInt(request.headers.get('content-length') || '', 10) > 512) {
+      return new Response('ERR toolarge\n', { status: 413, headers });
+    }
+    let raw = '';
+    try { raw = await request.text(); } catch (e) { raw = ''; }
+    if (raw.length > 512) return new Response('ERR toolarge\n', { status: 413, headers });
+    let name = cleanNexWorldName(raw);
     if (!name) name = cleanNexWorldName(nexHexToText(url.searchParams.get('name') || ''));
     if (!name) return new Response('ERR noname\n', { status: 400, headers });
     const now = Date.now();
     const rec = this.playerForSid(sid);
-    if (sid) this.worldNames.set(sid, name);
+    if (sid) {
+      // A name for a sid that has no player record yet is kept for the next
+      // session of that client; the map is capped so it cannot grow forever.
+      if (!this.worldNames.has(sid) && this.worldNames.size >= 512) {
+        this.worldNames.delete(this.worldNames.keys().next().value);
+      }
+      this.worldNames.set(sid, name);
+    }
     if (rec) {
       rec.worldName = name;
       rec.updated = now;
@@ -1079,15 +1101,13 @@ class NexHubCore {
   worldNameFor(s) {
     const own = cleanNexWorldName(s.worldName || '');
     if (own) return own;
-    const rec = this.playerForPid(s.owner) || this.playerForPid(s.host);
-    if (rec && rec.worldName) return rec.worldName;
-    const conn = this.connFor(s.owner) || this.connFor(s.host);
-    const bySid = conn && conn.sid ? this.worldNames.get(conn.sid) : '';
-    if (bySid) return bySid;
+    const ann = this.announcedWorldName(s.owner) || this.announcedWorldName(s.host);
+    if (ann) return ann;
     const d = String(s.description || '').trim();
     if (d) return d;
     const fromApp = this.appBufferName(s.appBuffer);
     if (fromApp) return fromApp;
+    const rec = this.playerForPid(s.owner) || this.playerForPid(s.host);
     return ((rec && rec.name) || 'Player') + "'s World";
   }
 
@@ -1717,6 +1737,14 @@ class NexConnection {
       s.hostUrls = this.stationUrls.slice();
       for (const p of addPids) {
         if (!s.participants.includes(p) && s.participants.length < s.max) s.participants.push(p);
+      }
+      // A world name announced before the session existed (POST /worldname can
+      // arrive first) goes into the new session too.
+      const ann = this.hub.announcedWorldName(pid);
+      if (ann && !String(s.description || '').trim()) {
+        s.worldName = ann;
+        s.description = ann;
+        s.worldNameAuto = true;
       }
       this.sessions.set(s.gid, s);
       this.log('matchmake create gid=' + s.gid + ' pid=' + pid +

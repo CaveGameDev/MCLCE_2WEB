@@ -977,6 +977,9 @@ static void nex_process_tx(NexCurl *h, unsigned slot) {
             memmove(h->tx, h->tx + end, h->tx_len - end);
             h->tx_len -= end;
             h->handshake_done = true;
+            // A new NEX connection: the worker may have dropped the player
+            // record on the old one, so announce the world name again.
+            g_nex_world_sent[0] = 0;
             nex_log("slot=%u HTTP 101 sent (key=%s proto=%s accept=%s)", slot, key, prtcl, accept);
         }
     }
