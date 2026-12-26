@@ -310,6 +310,27 @@
     if (src.length > first) u8.set(src.subarray(first), dataOff);
   }
 
+  // Pia traffic goes to the station address (169.254.1.1 from nifm), which is
+  // not a room IP. Such datagrams use frame type 2, which carries the
+  // destination address so the peer can show it as the source.
+  function ipEq(a, b) {
+    return !!a && !!b && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+  }
+  function isStationIp(ip) {
+    if (!ip || ip[0] !== 169 || ip[1] !== 254) return false;
+    if (ipEq(ip, state.ip)) return false;
+    for (var k in state.peers) {
+      var p = state.peers[k];
+      if (p && ipEq(p.ip, ip)) return false;
+    }
+    for (var i = 0; i < state.hosts.length; i++) {
+      var h = state.hosts[i];
+      if (h && ipEq(h.ip, ip)) return false;
+    }
+    if (state.hostInfo && ipEq(state.hostInfo.ip, ip)) return false;
+    return true;
+  }
+
   function drainTx() {
     if (!attached || !state.wsOpen) return;
     var ws = state.ws;
@@ -331,13 +352,17 @@
       var payload = plen ? ringReadBytes(OFF.TX_DATA, tail + REC_HDR, plen) : new Uint8Array(0);
       var srcPort = hdv.getUint32(4, true) & 0xffff;
       var dstPort = hdv.getUint32(8, true) & 0xffff;
-      var frame = new Uint8Array(5 + plen);
-      frame[0] = 1;
+      var dip = [hdr[12], hdr[13], hdr[14], hdr[15]];
+      var station = isStationIp(dip);
+      var flen = station ? 9 : 5;
+      var frame = new Uint8Array(flen + plen);
+      frame[0] = station ? 2 : 1;
       frame[1] = srcPort & 0xff;
       frame[2] = (srcPort >> 8) & 0xff;
       frame[3] = dstPort & 0xff;
       frame[4] = (dstPort >> 8) & 0xff;
-      frame.set(payload, 5);
+      if (station) { frame[5] = dip[0]; frame[6] = dip[1]; frame[7] = dip[2]; frame[8] = dip[3]; }
+      frame.set(payload, flen);
       try { ws.send(frame.buffer); state.txPackets++; } catch (e) { break; }
       tail = (tail + total) >>> 0;
       wrU32(OFF.TX_TAIL, tail);
@@ -345,7 +370,7 @@
   }
 
   // ---- WS -> C: UDP RX ring push --------------------------------------------
-  function pushRx(srcNode, srcPort, dstPort, payload) {
+  function pushRx(srcNode, srcPort, dstPort, payload, srcIp) {
     if (!attached) return;
     var plen = Math.min(payload.length, MAX_PAYLOAD);
     var total = (REC_HDR + plen + 3) & ~3;
@@ -356,7 +381,7 @@
     var rec = new Uint8Array(total);
     var rv = new DataView(rec.buffer);
     var peer = state.peers[srcNode];
-    var sip = (peer && Array.isArray(peer.ip)) ? peer.ip : [169, 254, 1, srcNode & 0xff];
+    var sip = (srcIp && srcIp.length === 4) ? srcIp : ((peer && Array.isArray(peer.ip)) ? peer.ip : [169, 254, 1, srcNode & 0xff]);
     var dip = state.ip || [169, 254, 1, 1];
     rv.setUint32(0, total, true);
     rv.setUint32(4, srcPort, true);
@@ -559,11 +584,19 @@
   function onBinary(buf) {
     var bytes;
     try { bytes = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer || buf); } catch (e) { return; }
-    if (bytes.length < 6 || bytes[0] !== 1) return;
+    // Type 1: [0x01][node][u16 srcPort][u16 dstPort][payload]
+    // Type 2: [0x02][node][u16 srcPort][u16 dstPort][u8 dstIp[4]][payload]
+    if (bytes.length < 6 || (bytes[0] !== 1 && bytes[0] !== 2)) return;
     var srcNode = bytes[1];
     var srcPort = bytes[2] | (bytes[3] << 8);
     var dstPort = bytes[4] | (bytes[5] << 8);
-    pushRx(srcNode, srcPort, dstPort, bytes.subarray(6));
+    if (bytes[0] === 2) {
+      if (bytes.length < 10) return;
+      // Station-addressed datagram (Pia): show the destination station as the source.
+      pushRx(srcNode, srcPort, dstPort, bytes.subarray(10), [bytes[6], bytes[7], bytes[8], bytes[9]]);
+      return;
+    }
+    pushRx(srcNode, srcPort, dstPort, bytes.subarray(6), null);
   }
 
   // ---- periodic tick ---------------------------------------------------------

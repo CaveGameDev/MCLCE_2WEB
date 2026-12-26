@@ -3,7 +3,8 @@
 // Fills the imported symbols that are neither defined by the game's sdk module
 // nor registered by the ACNH-oriented runtime HLE (libc_hle / setjmp_hle /
 // nvn_boot): nn::vi + nv:: graphics bring-up, the deflate/compress side of
-// zlib, and harmless curl stubs (the web target has no libcurl).
+// zlib, and the libcurl HLE hooks (bodies live in mc_nex.c: a real WebSocket
+// bridge to the switchserver NEX endpoint).
 //
 // All guest pointers go through g_ptr()/g_cptr()/g_to_guest(); the AArch64 LP64
 // z_stream layout (112 bytes) is marshalled to the host wasm32 zlib z_stream,
@@ -19,6 +20,7 @@
 #include "hle_registry.h"
 #include "rt.h"
 #include "wiiu_platform.h"
+#include "mc_nex.h"
 
 // ============================================================================
 // nn::vi + nv:: graphics bring-up
@@ -385,29 +387,23 @@ static void mc_hle_inflateReset2(Cpu *c) {
 }
 
 // ============================================================================
-// libcurl stubs (no network stack in the web build)
+// libcurl hooks -> switchserver NEX bridge (mc_nex.c)
 // ============================================================================
-// curl return codes: CURLE_OK = 0, CURLE_FAILED_INIT = 2.
-static void mc_curl_log_once(const char *fn) {
-    static bool logged = false;
-    if (!logged) {
-        logged = true;
-        LOG("[mc-hle] libcurl is not available on the web target (%s -> failed)\n", fn);
-    }
-}
-
+// The old "libcurl not available" stubs are gone: mc_nex.c opens a real
+// WebSocket to the worker's /nex endpoint (WinHTTP on PC, page bridge via
+// shared memory on web) and translates the game's ClientWeb traffic.
 static void mc_curl_global_init_mem(Cpu *c)      { (void)c; c->x[0] = 0ull; }
 static void mc_curl_global_cleanup(Cpu *c)       { (void)c; c->x[0] = 0ull; }
-static void mc_curl_easy_init(Cpu *c)            { mc_curl_log_once("curl_easy_init"); c->x[0] = 0ull; }
-static void mc_curl_easy_cleanup(Cpu *c)         { (void)c; c->x[0] = 0ull; }
-static void mc_curl_easy_setopt(Cpu *c)          { (void)c; c->x[0] = 2ull; }
-static void mc_curl_easy_perform(Cpu *c)         { mc_curl_log_once("curl_easy_perform"); c->x[0] = 2ull; }
-static void mc_curl_easy_pause(Cpu *c)           { (void)c; c->x[0] = 2ull; }
-static void mc_curl_easy_recv(Cpu *c)            { (void)c; c->x[0] = 2ull; }
-static void mc_curl_easy_send(Cpu *c)            { (void)c; c->x[0] = 2ull; }
-static void mc_curl_formadd(Cpu *c)              { (void)c; c->x[0] = 1ull; }
-static void mc_curl_slist_append(Cpu *c)         { (void)c; c->x[0] = 0ull; }
-static void mc_curl_slist_free_all(Cpu *c)       { (void)c; c->x[0] = 0ull; }
+static void mc_curl_easy_init(Cpu *c)            { c->x[0] = mc_nex_curl_easy_init(c); }
+static void mc_curl_easy_cleanup(Cpu *c)         { mc_nex_curl_easy_cleanup(c); }
+static void mc_curl_easy_setopt(Cpu *c)          { mc_nex_curl_easy_setopt(c); }
+static void mc_curl_easy_perform(Cpu *c)         { mc_nex_curl_easy_perform(c); }
+static void mc_curl_easy_pause(Cpu *c)           { mc_nex_curl_easy_pause(c); }
+static void mc_curl_easy_recv(Cpu *c)            { mc_nex_curl_easy_recv(c); }
+static void mc_curl_easy_send(Cpu *c)            { mc_nex_curl_easy_send(c); }
+static void mc_curl_formadd(Cpu *c)              { mc_nex_curl_formadd(c); }
+static void mc_curl_slist_append(Cpu *c)         { c->x[0] = mc_nex_curl_slist_append(c); }
+static void mc_curl_slist_free_all(Cpu *c)       { mc_nex_curl_slist_free_all(c); }
 
 // ============================================================================
 // Registration

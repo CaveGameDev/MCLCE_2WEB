@@ -100,6 +100,22 @@ C API (`web_target/runtime/mc_save.h`): `mc_save_register()`,
   in-game save writes); boot log line to look for: `[mc_save] boot restore: N
   file(s) restored into /save` (or "fresh start").
 
+## Save-commit fixes (wave 6)
+
+- `fs_wiiu.c` `wiiu_mount_close()` commits dirty staged entries before it
+  frees the mount. Leaving a world for the title screen can close the save
+  filesystem with staged writes; these are no longer dropped.
+- PC and web/Node builds use the synchronous commit path
+  (`MC_SAVE_SYNC_COMMIT`): a save is on disk or in MEMFS when the game's
+  Commit / mount close returns. The async `ACNHSaveC2` worker is not created
+  on these targets. PC also does `fflush` + `_commit(fd)` before the atomic
+  rename.
+- After each successful commit, `fs_wiiu.c` calls the weak
+  `mc_save_notify_changed()`; the page polls `_mc_save_change_seq` every
+  700 ms (`mc_bridges.js` `pollSaveChanges`) and calls `MCSave.flush()` at
+  once (localStorage cache + IndexedDB). The 4 s auto-persist tick and the
+  pagehide/visibility flush stay as backup.
+
 ## Limits / notes
 
 - With `USE_PTHREADS=1` the WASM may run in a worker whose `globalThis` does not

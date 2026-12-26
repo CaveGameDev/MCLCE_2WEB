@@ -616,7 +616,11 @@ static void handle_control(const char *text) {
 }
 
 static void handle_binary(const uint8_t *data, int len) {
-    if (len < 6 || data[0] != 1) return;
+    // Type 1: [0x01][node][u16 srcPort][u16 dstPort][payload]
+    // Type 2: [0x02][node][u16 srcPort][u16 dstPort][u8 dstIp[4]][payload]
+    if (len < 6 || (data[0] != 1 && data[0] != 2)) return;
+    int kind = data[0];
+    if (kind == 2 && len < 10) return;
     int src_node = data[1];
     uint16_t src_port = (uint16_t)(data[2] | (data[3] << 8));
     uint16_t dst_port = (uint16_t)(data[4] | (data[5] << 8));
@@ -634,6 +638,13 @@ static void handle_binary(const uint8_t *data, int len) {
         }
     }
     relay_unlock();
+    if (kind == 2) {
+        // Station-addressed datagram (Pia): both PCs advertise 169.254.1.1 as
+        // their station address, so show the destination station as the source.
+        memcpy(sip, data + 6, 4);
+        pc_net_inject_relay(sip, src_port, dst_port, data + 10, len - 10);
+        return;
+    }
     if (!found) return;
     pc_net_inject_relay(sip, src_port, dst_port, data + 6, len - 6);
 }
@@ -655,17 +666,31 @@ static int ws_send_raw(int binary, const void *data, DWORD len) {
 int pc_relay_send(uint16_t src_port, const uint8_t dst_ip[4], uint16_t dst_port,
                   const uint8_t *data, int len) {
     if (!s_connected || !s_hWs || len < 0 || len > 60000) return -1;
-    uint8_t *frame = (uint8_t *)malloc((size_t)len + 5);
+    // Datagrams to a room player's virtual IP use frame type 1. Datagrams to
+    // another 169.254 address (Pia's station address, e.g. 169.254.1.1 from
+    // nifm) use type 2, which carries the destination address so the peer can
+    // show it as the source: that is the address the station URL advertises.
+    int station = 0;
+    relay_lock();
+    {
+        int room_ip = (g.have && memcmp(g.ip, dst_ip, 4) == 0);
+        for (int i = 0; !room_ip && i < g.nhosts; i++) if (memcmp(g.hosts[i].ip, dst_ip, 4) == 0) room_ip = 1;
+        for (int i = 0; !room_ip && i < g.npeers; i++) if (g.peers[i].used && memcmp(g.peers[i].ip, dst_ip, 4) == 0) room_ip = 1;
+        station = !room_ip;
+    }
+    relay_unlock();
+    int hdr = station ? 9 : 5;
+    uint8_t *frame = (uint8_t *)malloc((size_t)len + (size_t)hdr);
     if (!frame) return -1;
-    frame[0] = 1;
+    frame[0] = station ? 2 : 1;
     frame[1] = (uint8_t)(src_port & 0xFF);
     frame[2] = (uint8_t)(src_port >> 8);
     frame[3] = (uint8_t)(dst_port & 0xFF);
     frame[4] = (uint8_t)(dst_port >> 8);
-    if (len) memcpy(frame + 5, data, (size_t)len);
-    int r = ws_send_raw(1, frame, (DWORD)len + 5);
+    if (station) memcpy(frame + 5, dst_ip, 4);
+    if (len) memcpy(frame + hdr, data, (size_t)len);
+    int r = ws_send_raw(1, frame, (DWORD)len + (DWORD)hdr);
     free(frame);
-    (void)dst_ip;
     return r >= 0 ? len : -1;
 }
 

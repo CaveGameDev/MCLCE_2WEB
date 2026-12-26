@@ -13,12 +13,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cpu.h"
 #include "guest_mem.h"
 #include "hle_registry.h"
 #include "rt.h"
+#include "mc_nex.h"
 
 // ---------------------------------------------------------------------------
 // helpers
@@ -216,7 +218,160 @@ static void hle_mc_oe_set_performance_mode_changed_notification_enabled(Cpu *c)
 }
 
 // ---------------------------------------------------------------------------
-// nn::account  (preselected local user, offline)
+// friends directory state (used by nn::account and nn::friends below)
+//
+// The worker (server/worker.js /friends) keeps one record per online session.
+// This client sends its random session token (mc_nex_session_sid) and wanted
+// player name (MC_NET_NAME, default "Player"); the worker gives the session a
+// unique player name, and that name is the session id (also hashed into the
+// 64-bit account id). Every online session is a friend of every other one.
+// ---------------------------------------------------------------------------
+#define MC_FR_PRES_CAP 0xc0u
+#define MC_FR_MAXVALS  24
+
+typedef struct { char key[16]; char val[64]; } McCv;
+
+static struct {
+    bool srv;                 // identity came from the worker
+    bool fail_locked;         // worker unreachable: keep local identity
+    char name[32];            // session player name (= id)
+    char idhex[20];           // 64-bit session id (account id) as hex
+    char desc[96];
+    McCv vals[MC_FR_MAXVALS];
+    int nvals;
+    bool open;                // DeclareOpenOnlinePlaySession is active
+} g_fr;
+static char g_fr_rx[32768];
+static char g_fr_tx[4096];
+static int g_mc_fr_log_budget = 80;
+
+static int mc_hex_nib(int ch)
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+static int mc_hex_decode(const char *hex, char *out, int cap)
+{
+    int n = 0;
+    if (cap > 0) out[0] = 0;
+    if (!hex) return 0;
+    for (int i = 0; hex[i] && hex[i + 1]; i += 2) {
+        int a = mc_hex_nib(hex[i]), b = mc_hex_nib(hex[i + 1]);
+        if (a < 0 || b < 0) break;
+        if (n + 1 < cap) out[n] = (char)((a << 4) | b);
+        n++;
+    }
+    if (cap > 0) out[n < cap ? n : cap - 1] = 0;
+    return n < cap ? n : cap - 1;
+}
+
+static void mc_hex_encode(const char *s, char *out, int cap)
+{
+    static const char hx[] = "0123456789abcdef";
+    int o = 0;
+    if (cap <= 0) return;
+    if (!s) s = "";
+    for (; *s; s++) {
+        if (o + 2 >= cap) break;
+        out[o++] = hx[((unsigned char)*s) >> 4];
+        out[o++] = hx[(unsigned char)*s & 15];
+    }
+    out[o] = 0;
+}
+
+static int mc_tok_next(const char **pp, char *out, int cap)
+{
+    const char *p = *pp;
+    int n = 0;
+    while (*p == ' ' || *p == '\t' || *p == '\r') p++;
+    if (!*p || *p == '\n') { *pp = p; if (cap > 0) out[0] = 0; return 0; }
+    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        if (n + 1 < cap) out[n] = *p;
+        n++;
+        p++;
+    }
+    if (cap > 0) out[n < cap ? n : cap - 1] = 0;
+    *pp = p;
+    return 1;
+}
+
+static void mc_fr_parse_self(const char *line)
+{
+    const char *p = line;
+    char tok[128];
+    if (!mc_tok_next(&p, tok, sizeof tok)) return;
+    mc_hex_decode(tok, g_fr.name, sizeof g_fr.name);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return;
+    snprintf(g_fr.idhex, sizeof g_fr.idhex, "%s", tok);
+    g_fr.srv = true;
+}
+
+static uint64_t mc_fr_fallback_id(void)
+{
+    uint64_t h = 1469598103934665603ull;
+    const unsigned char *p = (const unsigned char *)mc_nex_session_sid();
+    for (; p && *p; p++) { h ^= (uint64_t)*p; h *= 1099511628211ull; }
+    return h | 0x8000000000000000ull;
+}
+
+// GET /friends for this session and parse the SELF line into g_fr.
+// Returns 1 when a full SELF line was parsed, 0 otherwise (g_fr stays valid).
+static int mc_fr_fetch_self(int *status_out)
+{
+    char path[400], qn[320], save_name[32], save_id[20];
+    bool was_srv = g_fr.srv;
+    int st;
+    mc_hex_encode(mc_nex_player_name(), qn, sizeof qn);
+    snprintf(path, sizeof path, "/friends?sid=%s&name=%s", mc_nex_session_sid(), qn);
+    st = mc_nex_http_request("GET", path, NULL, g_fr_rx, sizeof g_fr_rx);
+    if (status_out) *status_out = st;
+    const char *self = (st == 200) ? strstr(g_fr_rx, "SELF ") : NULL;
+    if (!self) return 0;
+    snprintf(save_name, sizeof save_name, "%s", g_fr.name);
+    snprintf(save_id, sizeof save_id, "%s", g_fr.idhex);
+    g_fr.srv = false;
+    mc_fr_parse_self(self + 5);
+    if (g_fr.srv && g_fr.name[0]) return 1;
+    snprintf(g_fr.name, sizeof g_fr.name, "%s", save_name);
+    snprintf(g_fr.idhex, sizeof g_fr.idhex, "%s", save_id);
+    g_fr.srv = was_srv;
+    return 0;
+}
+
+// Fetch (once) the session's player name and id from the worker. Falls back to
+// the wanted name and a session-derived account id when the worker is down.
+static void mc_fr_identity(void)
+{
+    int st = 0;
+    if (g_fr.srv || g_fr.fail_locked) return;
+    if (mc_fr_fetch_self(&st)) {
+        LOG("[mc-svc] friends identity: name=\"%s\" id=%s\n", g_fr.name, g_fr.idhex);
+        return;
+    }
+    g_fr.fail_locked = true;
+    snprintf(g_fr.name, sizeof g_fr.name, "%s", mc_nex_player_name());
+    snprintf(g_fr.idhex, sizeof g_fr.idhex, "%016llx", (unsigned long long)mc_fr_fallback_id());
+    LOG("[mc-svc] friends identity: worker status=%d -> local fallback name=\"%s\" id=%s\n", st, g_fr.name, g_fr.idhex);
+}
+
+// Re-read the session name and id from the worker (they can change when an old
+// record expired). Keeps the local nickname and account id equal to the server.
+static void mc_fr_refresh(void)
+{
+    char oldname[32], oldid[20];
+    snprintf(oldname, sizeof oldname, "%s", g_fr.name);
+    snprintf(oldid, sizeof oldid, "%s", g_fr.idhex);
+    if (!mc_fr_fetch_self(NULL)) return;
+    g_fr.fail_locked = false;
+    if (strcmp(oldname, g_fr.name) || strcmp(oldid, g_fr.idhex))
+        LOG("[mc-svc] friends identity refresh: name=\"%s\" id=%s\n", g_fr.name, g_fr.idhex);
+}
+
+// ---------------------------------------------------------------------------
+// nn::account  (preselected local user)
 // ---------------------------------------------------------------------------
 static void mc_write_user_handle(uint64_t ga)
 {
@@ -314,8 +469,10 @@ static void hle_mc_account_ensure_network_service_account_available(Cpu *c)
 static void hle_mc_account_get_network_service_account_id(Cpu *c)
 {
     mc_svc_trace("account::GetNetworkServiceAccountId");
-    // (NetworkServiceAccountId* out, const UserHandle& handle)
-    if (c->x[0]) g_st64(c->x[0], 0x0000000012345678ull);
+    // (NetworkServiceAccountId* out, const UserHandle& handle). The id is the
+    // session's 64-bit id derived from its unique player name.
+    mc_fr_identity();
+    if (c->x[0]) g_st64(c->x[0], strtoull(g_fr.idhex, NULL, 16));
     c->x[0] = RES_OK;
 }
 
@@ -324,9 +481,12 @@ static void hle_mc_account_get_nickname(Cpu *c)
     mc_svc_trace("account::GetNickname");
     // (Nickname* out, const Uid& uid) -- Nickname is 0x20 bytes.
     uint64_t out = c->x[0];
+    mc_fr_identity();
     if (out) {
+        size_t n = strlen(g_fr.name);
+        if (n > 0x1f) n = 0x1f;
         g_zero(out, 0x20u);
-        memcpy(g_ptr(out), "Player", 6u);
+        memcpy(g_ptr(out), g_fr.name, n);
     }
     c->x[0] = RES_OK;
 }
@@ -414,15 +574,49 @@ static void hle_mc_account_async_get_system_event(Cpu *c)
 }
 
 // ---------------------------------------------------------------------------
-// nn::friends  (offline: no friend list, local-only presence)
+// nn::err  (error dialogs)
+// The real SDK ShowError opens an error applet and waits for the user to close
+// it. Our runtime has no error applet, so the call would block that guest
+// thread forever (seen at boot: the online/friends worker thread blocks inside
+// ShowError, and Save and Quit to Title then waits on it forever). Log the
+// code and return at once.
+// ---------------------------------------------------------------------------
+static int g_mc_err_show_logged;
+
+static void mc_err_show(uint32_t code, const char *which)
+{
+    if (g_mc_err_show_logged < 16) {
+        g_mc_err_show_logged++;
+        LOG("[mc-svc] nn::err::ShowError(%s) code=0x%08x\n", which, code);
+    }
+}
+
+static void hle_mc_err_show_error_result(Cpu *c)
+{
+    // void nn::err::ShowError(nn::Result)
+    mc_err_show((uint32_t)c->x[0], "Result");
+    c->x[0] = 0;
+}
+
+static void hle_mc_err_show_error_code(Cpu *c)
+{
+    // void nn::err::ShowError(const nn::err::ErrorCode& / by value)
+    mc_err_show((uint32_t)c->x[0], "ErrorCode");
+    c->x[0] = 0;
+}
+
+// ---------------------------------------------------------------------------
+// nn::friends  (online friends = every other online session; id = player name)
 //
 // main imports these from the SDK's friends library.  The real SDK bodies
-// call nn::account::ListOpenUsers and the friends service using state that the
-// HLE'd nn::account::Initialize never creates (the SDK's account manager stays
-// zero), so they crash on a null virtual call.  Answer them here instead.
-// Object sizes and field offsets match the SDK v0 layout: UserPresence and
-// FriendPresence are 0xe0 bytes (Uid at +0x0, key/value text at +0x20..+0xe0)
-// and Friend is 0x200 bytes.
+// call the friends service using state that the HLE'd nn::account::Initialize
+// never creates, so they crash on a null virtual call.  Answer them here.
+//
+// Layouts match the SDK v0: UserPresence and FriendPresence are 0xe0 bytes
+// (Uid at +0x0, presence text at +0x20..+0xe0), Friend is 0x200 bytes
+// (account id u64 +0x10, nickname +0x18, FriendPresence +0x40, is_valid
+// +0x128). Presence text is the SDK PresenceAccessor format: repeated
+// "key\0value\0" pairs (the real SDK accessors and our HLE getters read it).
 // ---------------------------------------------------------------------------
 static void mc_copy_guest_cstr(uint64_t dst, const char *src, size_t cap)
 {
@@ -432,6 +626,121 @@ static void mc_copy_guest_cstr(uint64_t dst, const char *src, size_t cap)
     if (src) { for (; i + 1 < cap && src[i]; i++) d[i] = src[i]; }
     d[i] = '\0';
     if (i + 1 < cap) g_zero(dst + i + 1, cap - i - 1);
+}
+
+// Append (or replace) one "key\0value\0" pair in a guest presence buffer.
+static void mc_pres_buf_write(uint64_t buf_ga, const char *key, const char *value)
+{
+    uint8_t tmp[MC_FR_PRES_CAP];
+    const uint8_t *src = (const uint8_t *)g_cptr(buf_ga);
+    size_t slen = 0, o = 0, klen = strlen(key), vlen = strlen(value);
+    memset(tmp, 0, sizeof tmp);
+    while (slen + 1 < MC_FR_PRES_CAP) {
+        size_t k0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t kl = slen - k0;
+        if (slen >= MC_FR_PRES_CAP) break;
+        slen++;
+        size_t v0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t vl = slen - v0;
+        if (slen < MC_FR_PRES_CAP) slen++;
+        if (!kl && !vl) break;
+        if (!kl) continue;
+        if (kl == klen && !memcmp(src + k0, key, klen)) continue;
+        if (o + kl + 1 + vl + 1 >= sizeof tmp) continue;
+        memcpy(tmp + o, src + k0, kl); o += kl; tmp[o++] = 0;
+        memcpy(tmp + o, src + v0, vl); o += vl; tmp[o++] = 0;
+    }
+    if (key[0] && o + klen + 1 + vlen + 1 < sizeof tmp) {
+        memcpy(tmp + o, key, klen); o += klen; tmp[o++] = 0;
+        memcpy(tmp + o, value, vlen); o += vlen; tmp[o++] = 0;
+    }
+    memcpy(g_ptr(buf_ga), tmp, MC_FR_PRES_CAP);
+}
+
+// Read the "key\0value\0" pairs of a guest presence buffer.
+static int mc_pres_read(uint64_t buf_ga, char *desc, int desccap, McCv *vals, int maxvals)
+{
+    const uint8_t *src = (const uint8_t *)g_cptr(buf_ga);
+    size_t slen = 0;
+    int n = 0;
+    if (desc && desccap > 0) desc[0] = 0;
+    while (slen + 1 < MC_FR_PRES_CAP) {
+        size_t k0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t kl = slen - k0;
+        if (slen >= MC_FR_PRES_CAP) break;
+        slen++;
+        size_t v0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t vl = slen - v0;
+        if (slen < MC_FR_PRES_CAP) slen++;
+        if (!kl && !vl) break;
+        if (!kl) continue;
+        char key[16], val[64];
+        size_t kc = kl < sizeof key - 1 ? kl : sizeof key - 1;
+        size_t vc = vl < sizeof val - 1 ? vl : sizeof val - 1;
+        memcpy(key, src + k0, kc); key[kc] = 0;
+        memcpy(val, src + v0, vc); val[vc] = 0;
+        if (desc && !strcmp(key, "sys_description")) { snprintf(desc, (size_t)desccap, "%s", val); continue; }
+        if (vals && n < maxvals) {
+            snprintf(vals[n].key, sizeof vals[n].key, "%s", key);
+            snprintf(vals[n].val, sizeof vals[n].val, "%s", val);
+            n++;
+        }
+    }
+    return n;
+}
+
+// Guest address of a key's value in a presence buffer, or 0 when absent.
+static uint64_t mc_pres_find_ga(uint64_t buf_ga, const char *key)
+{
+    const uint8_t *src = (const uint8_t *)g_cptr(buf_ga);
+    size_t slen = 0, klen = strlen(key);
+    while (slen + 1 < MC_FR_PRES_CAP) {
+        size_t k0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t kl = slen - k0;
+        if (slen >= MC_FR_PRES_CAP) break;
+        slen++;
+        size_t v0 = slen;
+        while (slen < MC_FR_PRES_CAP && src[slen]) slen++;
+        size_t vl = slen - v0;
+        if (slen < MC_FR_PRES_CAP) slen++;
+        if (!kl && !vl) break;
+        if (kl == klen && !memcmp(src + k0, key, klen)) return buf_ga + (uint64_t)v0;
+    }
+    return 0;
+}
+
+static uint64_t mc_fr_empty_ga(void)
+{
+    static uint64_t ga;
+    if (!ga) { ga = hle_alloc_guest(8); if (ga) g_zero(ga, 8); }
+    return ga;
+}
+
+// Snapshot the local presence from a UserPresence object and publish it to the
+// worker when an online play session is open.
+static void mc_fr_publish(void)
+{
+    char qn[256], qd[256];
+    int o;
+    mc_fr_identity();
+    mc_hex_encode(g_fr.name, qn, sizeof qn);
+    mc_hex_encode(g_fr.desc, qd, sizeof qd);
+    o = snprintf(g_fr_tx, sizeof g_fr_tx, "SID %s\nNAME %s\nOPEN %d\nSTATUS 1\nDESC %s\n",
+                 mc_nex_session_sid(), qn, g_fr.open ? 1 : 0, qd);
+    for (int i = 0; i < g_fr.nvals && o > 0 && o < (int)sizeof g_fr_tx - 160; i++) {
+        char qk[40], qv[160];
+        mc_hex_encode(g_fr.vals[i].key, qk, sizeof qk);
+        mc_hex_encode(g_fr.vals[i].val, qv, sizeof qv);
+        o += snprintf(g_fr_tx + o, sizeof g_fr_tx - (size_t)o, "VAL %s %s\n", qk, qv);
+    }
+    int st = mc_nex_http_request("POST", "/friends/presence", g_fr_tx, g_fr_rx, sizeof g_fr_rx);
+    LOG("[mc-svc] friends publish open=%d vals=%d desc=\"%s\" -> status=%d\n",
+        g_fr.open ? 1 : 0, g_fr.nvals, g_fr.desc, st);
 }
 
 static void hle_mc_friends_user_presence_ctor(Cpu *c)
@@ -451,12 +760,12 @@ static void hle_mc_friends_user_presence_set_app_value(Cpu *c)
 {
     // (this, const char* key, const char* value)
     uint64_t self = c->x[0], key = c->x[1], value = c->x[2];
-    if (self) {
-        char buf[0xc0];
-        const char *k = key ? (const char *)g_cptr(key) : "";
-        const char *v = value ? (const char *)g_cptr(value) : "";
-        snprintf(buf, sizeof(buf), "%s=%s", k, v);
-        mc_copy_guest_cstr(self + 0x20u, buf, 0xc0u);
+    const char *k = key ? (const char *)g_cptr(key) : "";
+    const char *v = value ? (const char *)g_cptr(value) : "";
+    if (self) mc_pres_buf_write(self + 0x20u, k, v);
+    if (g_mc_fr_log_budget > 0) {
+        g_mc_fr_log_budget--;
+        LOG("[mc-svc] friends::UserPresence::SetAppValue %s=%s\n", k, v);
     }
     c->x[0] = RES_OK;
 }
@@ -465,14 +774,25 @@ static void hle_mc_friends_user_presence_set_description(Cpu *c)
 {
     // (this, const char* description)
     uint64_t self = c->x[0], desc = c->x[1];
-    if (self) mc_copy_guest_cstr(self + 0x20u, desc ? (const char *)g_cptr(desc) : "", 0xc0u);
+    const char *d = desc ? (const char *)g_cptr(desc) : "";
+    if (self) mc_pres_buf_write(self + 0x20u, "sys_description", d);
+    if (g_mc_fr_log_budget > 0) {
+        g_mc_fr_log_budget--;
+        LOG("[mc-svc] friends::UserPresence::SetDescription %s\n", d);
+    }
     c->x[0] = RES_OK;
 }
 
 static void hle_mc_friends_user_presence_commit(Cpu *c)
 {
     mc_svc_trace("friends::UserPresence::Commit");
-    (void)c;
+    uint64_t self = c->x[0];
+    if (self) {
+        char desc[96];
+        g_fr.nvals = mc_pres_read(self + 0x20u, desc, sizeof desc, g_fr.vals, MC_FR_MAXVALS);
+        snprintf(g_fr.desc, sizeof g_fr.desc, "%s", desc);
+        if (g_fr.open) mc_fr_publish();
+    }
     c->x[0] = RES_OK;
 }
 
@@ -486,15 +806,102 @@ static void hle_mc_friends_friend_presence_ctor(Cpu *c)
     if (c->x[0]) g_zero(c->x[0], 0xe0u);
 }
 
+// One "F ..." line from GET /friends -> one 0x200-byte guest Friend.
+static int mc_fr_fill_friend(uint64_t ga, const char *line)
+{
+    const char *p = line;
+    char tok[320], name[40], desc[96];
+    uint64_t id, buf_ga;
+    uint32_t status;
+    int nv;
+    uint8_t *buf;
+    size_t o = 0;
+    g_zero(ga, 0x200u);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;
+    mc_hex_decode(tok, name, sizeof name);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;
+    id = strtoull(tok, NULL, 16);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;          // pid
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;
+    status = (uint32_t)strtoul(tok, NULL, 16);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;
+    mc_hex_decode(tok, desc, sizeof desc);
+    if (!mc_tok_next(&p, tok, sizeof tok)) return 0;
+    nv = atoi(tok);
+    g_st64(ga + 0x10u, id);
+    mc_copy_guest_cstr(ga + 0x18u, name, 0x24u);            // nickname (+0x18..+0x40)
+    g_st32(ga + 0x40u + 0x18u, status ? status : 1u);       // FriendPresence::status
+    g_st8(ga + 0x40u + 0x1Cu, 1u);                          // same presence group app
+    buf_ga = ga + 0x40u + 0x20u;
+    buf = (uint8_t *)g_ptr(buf_ga);
+    memset(buf, 0, MC_FR_PRES_CAP);
+    for (int i = 0; i < nv && i < 24; i++) {
+        char *colon;
+        char k[16], v[64];
+        size_t kl, vl;
+        if (!mc_tok_next(&p, tok, sizeof tok)) break;
+        colon = strchr(tok, ':');
+        if (!colon) continue;
+        *colon = 0;
+        mc_hex_decode(tok, k, sizeof k);
+        mc_hex_decode(colon + 1, v, sizeof v);
+        kl = strlen(k); vl = strlen(v);
+        if (!kl || o + kl + 1 + vl + 1 >= MC_FR_PRES_CAP) continue;
+        memcpy(buf + o, k, kl); o += kl; buf[o++] = 0;
+        memcpy(buf + o, v, vl); o += vl; buf[o++] = 0;
+    }
+    if (desc[0]) {
+        const char *k = "sys_description";
+        size_t kl = strlen(k), vl = strlen(desc);
+        if (o + kl + 1 + vl + 1 < MC_FR_PRES_CAP) {
+            memcpy(buf + o, k, kl); o += kl; buf[o++] = 0;
+            memcpy(buf + o, desc, vl); o += vl; buf[o++] = 0;
+        }
+    }
+    g_st8(ga + 0x128u, 1u);                                 // is_valid
+    return 1;
+}
+
 static void hle_mc_friends_get_friend_list(Cpu *c)
 {
     mc_svc_trace("friends::GetFriendList");
     // (int* outCount, Friend* outFriends, const Uid&, int startIndex, int count, const FriendFilter&)
     uint64_t out_count = c->x[0];
     uint64_t out_friends = c->x[1];
-    int max_count = (int)c->x[4];
-    if (out_friends && max_count > 0) g_zero(out_friends, 0x200u);
+    int start = (int)(int32_t)(uint32_t)c->x[3];
+    int max_count = (int)(int32_t)(uint32_t)c->x[4];
+    int count = 0;
+    char path[400], qn[320];
+    int st;
     if (out_count) g_st32(out_count, 0u);
+    if (!out_friends || max_count <= 0) { c->x[0] = RES_OK; return; }
+    if (max_count > 300) max_count = 300;
+    if (start < 0) start = 0;
+    mc_fr_identity();
+    mc_hex_encode(mc_nex_player_name(), qn, sizeof qn);
+    snprintf(path, sizeof path, "/friends?sid=%s&name=%s", mc_nex_session_sid(), qn);
+    st = mc_nex_http_request("GET", path, NULL, g_fr_rx, sizeof g_fr_rx);
+    if (st == 200) {
+        char *p = g_fr_rx;
+        int seen = 0;
+        while (*p) {
+            char *eol = strchr(p, '\n');
+            if (eol) *eol = 0;
+            if (!strncmp(p, "SELF ", 5)) {
+                mc_fr_parse_self(p + 5);
+            } else if (p[0] == 'F' && p[1] == ' ') {
+                if (seen++ < start) { /* skip earlier entries */ }
+                else if (count < max_count) {
+                    if (mc_fr_fill_friend(out_friends + (uint64_t)count * 0x200u, p + 2)) count++;
+                }
+            }
+            if (!eol) break;
+            p = eol + 1;
+        }
+    }
+    if (out_count) g_st32(out_count, (uint32_t)count);
+    LOG("[mc-svc] friends::GetFriendList -> status=%d start=%d max=%d friends=%d self=\"%s\"\n",
+        st, start, max_count, count, g_fr.name);
     c->x[0] = RES_OK;
 }
 
@@ -508,13 +915,16 @@ static void hle_mc_friends_update_friend_info(Cpu *c)
 static void hle_mc_friends_declare_open_session(Cpu *c)
 {
     mc_svc_trace("friends::DeclareOpenOnlinePlaySession");
-    (void)c;
+    mc_fr_refresh();
+    g_fr.open = true;
+    mc_fr_publish();
     c->x[0] = RES_OK;
 }
 
 static void hle_mc_friends_declare_close_session(Cpu *c)
 {
-    (void)c;
+    mc_svc_trace("friends::DeclareCloseOnlinePlaySession");
+    if (g_fr.open) { g_fr.open = false; mc_fr_publish(); }
     c->x[0] = RES_OK;
 }
 
@@ -529,6 +939,52 @@ static void hle_mc_friends_get_play_history_key(Cpu *c)
     // (PlayHistoryRegistrationKey* out, const Uid&, bool)
     if (c->x[0]) g_zero(c->x[0], 0x18u);
     c->x[0] = RES_OK;
+}
+
+// ---- friend accessors (the join tab reads presence through these) ----------
+static void hle_mc_friends_friend_get_account_id(Cpu *c)
+{
+    c->x[0] = c->x[0] ? g_ld64(c->x[0] + 0x10u) : 0;
+}
+
+static void hle_mc_friends_friend_get_nickname(Cpu *c)
+{
+    c->x[0] = c->x[0] ? c->x[0] + 0x18u : 0;
+}
+
+static void hle_mc_friends_friend_get_presence(Cpu *c)
+{
+    c->x[0] = c->x[0] ? c->x[0] + 0x40u : 0;
+}
+
+static void hle_mc_friends_friend_is_valid(Cpu *c)
+{
+    c->x[0] = c->x[0] ? (uint64_t)g_ld8(c->x[0] + 0x128u) : 0;
+}
+
+static void hle_mc_friends_presence_get_status(Cpu *c)
+{
+    c->x[0] = c->x[0] ? (uint64_t)g_ld32(c->x[0] + 0x18u) : 0;
+}
+
+static void hle_mc_friends_presence_same_group(Cpu *c)
+{
+    c->x[0] = c->x[0] ? (uint64_t)g_ld8(c->x[0] + 0x1cu) : 0;
+}
+
+static void hle_mc_friends_presence_get_app_value(Cpu *c)
+{
+    uint64_t self = c->x[0], key_ga = c->x[1];
+    const char *key = key_ga ? (const char *)g_cptr(key_ga) : "";
+    uint64_t v = (self && key[0]) ? mc_pres_find_ga(self + 0x20u, key) : 0;
+    c->x[0] = v ? v : mc_fr_empty_ga();
+}
+
+static void hle_mc_friends_presence_get_description(Cpu *c)
+{
+    uint64_t self = c->x[0];
+    uint64_t v = self ? mc_pres_find_ga(self + 0x20u, "sys_description") : 0;
+    c->x[0] = v ? v : mc_fr_empty_ga();
 }
 
 // ---------------------------------------------------------------------------
@@ -623,6 +1079,10 @@ static void mc_services_register_impl(void)
     hle_register("_ZN2nn7account12AsyncContext6CancelEv", hle_mc_account_async_cancel);
     hle_register("_ZN2nn7account12AsyncContext14GetSystemEventEPNS_2os11SystemEventE", hle_mc_account_async_get_system_event);
 
+    // nn::err
+    hle_register("_ZN2nn3err9ShowErrorENS_6ResultE", hle_mc_err_show_error_result);
+    hle_register("_ZN2nn3err9ShowErrorENS0_9ErrorCodeE", hle_mc_err_show_error_code);
+
     // nn::friends
     hle_register("_ZN2nn7friends12UserPresenceC1Ev", hle_mc_friends_user_presence_ctor);
     hle_register("_ZN2nn7friends12UserPresence10InitializeERKNS_7account3UidE", hle_mc_friends_user_presence_initialize);
@@ -637,8 +1097,16 @@ static void mc_services_register_impl(void)
     hle_register("_ZN2nn7friends29DeclareCloseOnlinePlaySessionERKNS_7account3UidE", hle_mc_friends_declare_close_session);
     hle_register("_ZN2nn7friends14AddPlayHistoryERKNS_7account3UidERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameESA_", hle_mc_friends_add_play_history);
     hle_register("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb", hle_mc_friends_get_play_history_key);
+    hle_register("_ZNK2nn7friends6Friend12GetAccountIdEv", hle_mc_friends_friend_get_account_id);
+    hle_register("_ZNK2nn7friends6Friend11GetNicknameEv", hle_mc_friends_friend_get_nickname);
+    hle_register("_ZNK2nn7friends6Friend11GetPresenceEv", hle_mc_friends_friend_get_presence);
+    hle_register("_ZNK2nn7friends6Friend7IsValidEv", hle_mc_friends_friend_is_valid);
+    hle_register("_ZNK2nn7friends14FriendPresence9GetStatusEv", hle_mc_friends_presence_get_status);
+    hle_register("_ZNK2nn7friends14FriendPresence30IsSamePresenceGroupApplicationEv", hle_mc_friends_presence_same_group);
+    hle_register("_ZNK2nn7friends14FriendPresence11GetAppValueEPKc", hle_mc_friends_presence_get_app_value);
+    hle_register("_ZNK2nn7friends14FriendPresence14GetDescriptionEv", hle_mc_friends_presence_get_description);
 
-    LOG("[mc-svc] MC service HLE registered (vi=7 nv=3 oe=9 account=21 friends=13)\n");
+    LOG("[mc-svc] MC service HLE registered (vi=7 nv=3 oe=9 account=21 friends=21 err=2)\n");
 }
 
 // Public entry point (call before loader_load() or let hle_vi_register() pull

@@ -15,6 +15,16 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#include <io.h>
+#endif
+
+// Host targets (PC and web/Node) commit saves synchronously on the calling
+// thread instead of queueing them to the async ACNHSaveC2 worker.  A save is
+// then in /save (disk or MEMFS) when the game's Commit / mount close returns.
+#if defined(MC_PC_TARGET) || (defined(MC_WEB_TARGET) && !defined(__WIIU__))
+#define MC_SAVE_SYNC_COMMIT 1
+#endif
 
 #include <lz4.h>
 #include <lz4frame.h>
@@ -6893,6 +6903,13 @@ static bool commit_save_job_disk_locked(const SaveJob *job) {
 #else
     bool ok = save_job_stream_payload(job, f);
 #endif
+    if (ok) {
+        // Make the data durable before the rename replaces the old save file.
+        if (fflush(f) != 0) ok = false;
+#if defined(_WIN32)
+        else { int fd = _fileno(f); if (fd >= 0 && _commit(fd) != 0) ok = false; }
+#endif
+    }
     if (fclose(f) != 0) ok = false;
     if (!ok) {
         save_remove_best(tmp_path);
@@ -6917,6 +6934,11 @@ static bool commit_save_job_disk(const SaveJob *job) {
     if (g_save_io_mtx) wiiu_mutex_lock(g_save_io_mtx);
     bool ok = commit_save_job_disk_locked(job);
     if (g_save_io_mtx) wiiu_mutex_unlock(g_save_io_mtx);
+    if (ok) {
+        // Weak hook implemented by mc_save.c: mark the browser /save mirror dirty.
+        extern void mc_save_notify_changed(void) __attribute__((weak));
+        if (mc_save_notify_changed) mc_save_notify_changed();
+    }
     return ok;
 }
 
@@ -7074,8 +7096,11 @@ static void save_store_init(void) {
             s_save_fs_inited ? 1 : 0, s_save_io_inited ? 1 : 0);
     }
 #endif
-    WiiuThread *worker = wiiu_thread_create("ACNHSaveC2", save_worker_main, NULL,
-                                            65536, 22, WIIU_CORE_IO);
+    WiiuThread *worker = NULL;
+#ifndef MC_SAVE_SYNC_COMMIT
+    worker = wiiu_thread_create("ACNHSaveC2", save_worker_main, NULL,
+                                65536, 22, WIIU_CORE_IO);
+#endif
     __atomic_store_n(&g_save_worker, worker, __ATOMIC_RELEASE);
     // Publish ready ONLY after ALL mutexes, condvars, FSA clients, SAVEInit(), and g_save_worker are live!
     __atomic_store_n(&s_save_store_ready, 1u, __ATOMIC_RELEASE);
@@ -7111,10 +7136,10 @@ static bool save_queue_can_coalesce_locked(const char *path, int k) {
     return true;
 }
 
-#if defined(MC_PC_TARGET)
-// PC: commit straight to disk on the calling thread.  No async queue, so a
-// save is on disk when the game's Commit returns, and exit cannot lose or
-// stall on pending save jobs.
+#if defined(MC_SAVE_SYNC_COMMIT)
+// PC / web: commit straight to disk (or MEMFS) on the calling thread.  No
+// async queue, so a save is there when the game's Commit returns, and exit
+// cannot lose or stall on pending save jobs.
 static void pc_commit_save_sync(const char *path, SaveBuf *sb, bool deleted) {
     wiiu_mutex_lock(g_save_mtx);
     save_rcache_invalidate_locked(path);
@@ -7163,7 +7188,7 @@ static void save_enqueue_commit_sb(const char *path, SaveBuf *sb) {
     save_store_init();
     size_t size = sb ? sb->size : 0u;
 
-#if defined(MC_PC_TARGET)
+#if defined(MC_SAVE_SYNC_COMMIT)
     (void)size;
     pc_commit_save_sync(path, sb, false);
     return;
@@ -7224,7 +7249,7 @@ static void save_enqueue_commit_sb(const char *path, SaveBuf *sb) {
 static void save_enqueue_commit_ex(const char *path, uint8_t *owned_data,
                                    const uint8_t *src_data, size_t size, bool deleted) {
     save_store_init();
-#if defined(MC_PC_TARGET)
+#if defined(MC_SAVE_SYNC_COMMIT)
     {
         SaveBuf *pc_sb = NULL;
         if (!deleted && size > 0) {
@@ -7392,7 +7417,7 @@ static void save_enqueue_commit_owned(const char *path, uint8_t *owned_data, siz
 static void save_enqueue_commit_disk_ex(const char *path, const char *stage_path,
                                         size_t size, bool exact_size, bool zero_fill) {
     save_store_init();
-#if defined(MC_PC_TARGET)
+#if defined(MC_SAVE_SYNC_COMMIT)
     save_rcache_invalidate_path(path);
     {
         SaveJob job;
@@ -9318,6 +9343,15 @@ static int rm_tree(const char *p, bool keep_root) {
 static void wiiu_mount_close(HleService *s) {
     WiiuMount *m = (WiiuMount *)s->state;
     if (!m) return;
+    // A mounted save filesystem can be closed with staged (not yet committed)
+    // writes, e.g. when the game leaves a world for the title screen.  Commit
+    // them first so the close does not drop the latest save data.
+    for (int i = 0; i < m->nstaged; i++) {
+        if (m->staged[i].dirty) {
+            mount_commit(m);
+            break;
+        }
+    }
     for (int i = 0; i < m->nstaged; i++) mount_clear_staged_payload(&m->staged[i]);
     wiiu_mount_free(m);
     s->state = NULL;
@@ -9327,6 +9361,12 @@ static void wiiu_filesystem_handler(HleService *s, HleIpcReq *req, HleIpcResp *r
     WiiuMount *m = (WiiuMount *)s->state;
     char p[512], p2[512];
     make_host_path(m, ipc_in_path(req, 0), p, sizeof p);
+    // mc_save.c remembers the save id touched last so the online server list
+    // can show the world name of the save being played.
+    {
+        extern void mc_save_note_open(const char *path) __attribute__((weak));
+        if (mc_save_note_open) mc_save_note_open(p);
+    }
     switch (req->cmd) {
     case 0: { // CreateFile(option, size)
         int64_t sz = ipc_in_i64(req, 8);

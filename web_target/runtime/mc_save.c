@@ -20,6 +20,10 @@
 // in fs_wiiu.c; this module only mirrors the resulting /save tree.
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 #include "mc_save.h"
 #include "rt.h"
@@ -69,6 +73,18 @@ static void mc_save_js_flush(void) {}
 
 static bool g_mc_save_registered = false;
 static int  g_mc_save_restored = 0;
+static volatile unsigned g_mc_save_change_seq = 0;
+
+// Called by fs_wiiu.c (weak symbol) after every successful save commit.
+// The browser page polls mc_save_change_seq() and flushes the /save mirror
+// right away instead of waiting for the 4 s auto-persist tick.
+void mc_save_notify_changed(void) {
+    __atomic_add_fetch(&g_mc_save_change_seq, 1u, __ATOMIC_RELEASE);
+}
+
+unsigned mc_save_change_seq(void) {
+    return __atomic_load_n(&g_mc_save_change_seq, __ATOMIC_ACQUIRE);
+}
 
 int mc_save_boot_restore(void) {
     int n = mc_save_js_boot_restore();
@@ -95,4 +111,120 @@ void mc_save_register(void) {
     if (g_mc_save_registered) return;
     g_mc_save_registered = true;
     (void)mc_save_boot_restore();
+}
+
+// ============================================================================
+// World name of the save being played (for the online server list)
+// ============================================================================
+// The game stores each world in /save/save_1/<id>.dat + <id>.sub/... and keeps
+// the world name at offset 0 of <id>.ext as UTF-32LE characters. fs_wiiu.c
+// calls mc_save_note_open() for every file it touches through the save mount,
+// so the last <id> seen is the world the player loaded or created.
+static char g_world_root[160];
+static char g_world_id[40];
+static volatile int g_world_lock;
+
+static void world_lock(void) {
+    while (__atomic_test_and_set(&g_world_lock, __ATOMIC_ACQUIRE)) { }
+}
+static void world_unlock(void) {
+    __atomic_clear(&g_world_lock, __ATOMIC_RELEASE);
+}
+
+// Called by fs_wiiu.c with the host path of a save file system request, e.g.
+// "/save/save_1/261226003134.dat" or "/save/save_1/261226003134.sub/x".
+void mc_save_note_open(const char *path) {
+    if (!path || !path[0]) return;
+    const char *s = strstr(path, "/save_");
+    if (!s) return;
+    const char *slash = strchr(s + 1, '/');
+    if (!slash) return;
+    const char *name = slash + 1;
+    size_t n = 0;
+    while (name[n] >= '0' && name[n] <= '9') n++;
+    if (n < 8 || n > 31 || name[n] != '.') return;
+    size_t rootlen = (size_t)(slash - path);
+    if (rootlen >= sizeof g_world_root) return;
+    world_lock();
+    memcpy(g_world_root, path, rootlen);
+    g_world_root[rootlen] = 0;
+    memcpy(g_world_id, name, n);
+    g_world_id[n] = 0;
+    world_unlock();
+}
+
+// Read the world name (UTF-32LE code points at offset 0, NUL ended) from
+// <root>/<id>.ext and convert it to UTF-8. Returns 1 when a name was read.
+static int world_read_ext(const char *root, const char *id, char *out, int cap) {
+    char full[400];
+    snprintf(full, sizeof full, "%s/%s.ext", root, id);
+    FILE *f = fopen(full, "rb");
+    if (!f) return 0;
+    uint8_t buf[128];
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    int o = 0;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        uint32_t c = (uint32_t)buf[i] | ((uint32_t)buf[i + 1] << 8) |
+                     ((uint32_t)buf[i + 2] << 16) | ((uint32_t)buf[i + 3] << 24);
+        if (c == 0) break;
+        if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+        if (c < 32 || c == 127) continue;
+        char u[4];
+        int ul = 0;
+        if (c < 0x80) { u[ul++] = (char)c; }
+        else if (c < 0x800) {
+            u[ul++] = (char)(0xC0 | (c >> 6)); u[ul++] = (char)(0x80 | (c & 63));
+        } else if (c < 0x10000) {
+            u[ul++] = (char)(0xE0 | (c >> 12)); u[ul++] = (char)(0x80 | ((c >> 6) & 63));
+            u[ul++] = (char)(0x80 | (c & 63));
+        } else if (c <= 0x10FFFF) {
+            u[ul++] = (char)(0xF0 | (c >> 18)); u[ul++] = (char)(0x80 | ((c >> 12) & 63));
+            u[ul++] = (char)(0x80 | ((c >> 6) & 63)); u[ul++] = (char)(0x80 | (c & 63));
+        } else break;
+        if (o + ul >= cap) break;
+        memcpy(out + o, u, ul);
+        o += ul;
+    }
+    out[o] = 0;
+    while (o > 0 && out[o - 1] == ' ') out[--o] = 0;
+    int s = 0;
+    while (out[s] == ' ') s++;
+    if (s) memmove(out, out + s, (size_t)(o - s + 1));
+    return out[0] != 0;
+}
+
+// Current world name (the save the game touched last; newest .ext as fallback).
+int mc_world_name_current(char *out, int cap) {
+    if (!out || cap < 2) return 0;
+    out[0] = 0;
+    char root[160], id[40];
+    world_lock();
+    snprintf(root, sizeof root, "%s", g_world_root);
+    snprintf(id, sizeof id, "%s", g_world_id);
+    world_unlock();
+    if (!root[0]) snprintf(root, sizeof root, "/save/save_1");
+    if (id[0] && world_read_ext(root, id, out, cap)) return 1;
+    DIR *d = opendir(root);
+    if (!d) return 0;
+    char best[40] = "";
+    long long best_t = -1;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = 0;
+        while (e->d_name[n] >= '0' && e->d_name[n] <= '9') n++;
+        if (n < 8 || strcmp(e->d_name + n, ".ext") != 0) continue;
+        char full[400];
+        snprintf(full, sizeof full, "%s/%s", root, e->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if ((long long)st.st_mtime > best_t) {
+            best_t = (long long)st.st_mtime;
+            memcpy(best, e->d_name, n);
+            best[n] = 0;
+        }
+    }
+    closedir(d);
+    if (best[0] && world_read_ext(root, best, out, cap)) return 1;
+    return 0;
 }

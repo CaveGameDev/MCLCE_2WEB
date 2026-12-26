@@ -49,6 +49,10 @@
 #include "wiiu_platform.h"
 #include "mc_net.h"
 
+// Virtual fd from the libcurl -> NEX bridge (mc_nex.c). Weak fallback keeps
+// host builds that do not link mc_nex.c working.
+__attribute__((weak)) int mc_nex_vfd_ready(int fd, int for_write) { (void)fd; (void)for_write; return 0; }
+
 extern void *mc_net_shm_addr(void);
 
 // Online room transport (pc_relay.c): Worker / local nexserver WebSocket.
@@ -187,6 +191,10 @@ static PNetSock *fd_get(int32_t fd) {
     return k->used ? k : NULL;
 }
 
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
 static int32_t fd_alloc(SOCKET s, int is_dgram) {
     for (int i = 0; i < PNET_MAX_FDS; i++) {
         if (!g_fds[i].used) {
@@ -227,32 +235,39 @@ static void fd_close_all_locked(void) {
     }
 }
 
+// Queue one datagram on a socket's receive queue (caller holds net_lock).
+static void rxq_push(PNetSock *k, const uint8_t src_ip[4], uint16_t src_port,
+                     const uint8_t *data, int len) {
+    if (!k || !k->is_dgram || len < 0) return;
+    if (len > PNET_RX_MAX) len = PNET_RX_MAX;
+    if (!k->rxq) {
+        k->rxq = (PNetRxPkt *)malloc(sizeof(PNetRxPkt) * PNET_RXQ);
+        if (!k->rxq) return;
+        k->rx_head = 0;
+        k->rx_count = 0;
+    }
+    if (k->rx_count >= PNET_RXQ) {
+        k->rx_head++;
+        k->rx_count--;
+    }
+    PNetRxPkt *e = &k->rxq[(k->rx_head + k->rx_count) % PNET_RXQ];
+    memcpy(e->src_ip, src_ip, 4);
+    e->src_port = src_port;
+    e->len = (uint16_t)len;
+    if (len) memcpy(e->data, data, (size_t)len);
+    k->rx_count++;
+}
+
 // Called by pc_relay.c from its WebSocket receive thread: queue one relayed
 // datagram on the socket bound to dst_port.
 void pc_net_inject_relay(const uint8_t src_ip[4], uint16_t src_port,
                          uint16_t dst_port, const uint8_t *data, int len) {
     if (len < 0) return;
-    if (len > PNET_RX_MAX) len = PNET_RX_MAX;
     net_lock();
     for (int i = 0; i < PNET_MAX_FDS; i++) {
         PNetSock *k = &g_fds[i];
         if (!k->used || !k->is_dgram || k->local_port != dst_port) continue;
-        if (!k->rxq) {
-            k->rxq = (PNetRxPkt *)malloc(sizeof(PNetRxPkt) * PNET_RXQ);
-            if (!k->rxq) break;
-            k->rx_head = 0;
-            k->rx_count = 0;
-        }
-        if (k->rx_count >= PNET_RXQ) {
-            k->rx_head++;
-            k->rx_count--;
-        }
-        PNetRxPkt *e = &k->rxq[(k->rx_head + k->rx_count) % PNET_RXQ];
-        memcpy(e->src_ip, src_ip, 4);
-        e->src_port = src_port;
-        e->len = (uint16_t)len;
-        if (len) memcpy(e->data, data, (size_t)len);
-        k->rx_count++;
+        rxq_push(k, src_ip, src_port, data, len);
         break;
     }
     net_unlock();
@@ -340,6 +355,10 @@ static uint8_t *ipc_out_area(HleIpcReq *req, int i, uint64_t *size) {
     return (uint8_t *)g_ptr(b->addr);
 }
 
+// Pia NAT check emulation (see natcheck_handle below).
+static int natcheck_handle(PNetSock *k, const uint8_t dip[4], uint16_t dport,
+                           const uint8_t *data, uint32_t len);
+
 static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
     (void)s;
     net_lock();
@@ -385,6 +404,11 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
             int bufsz = 512 * 1024;
             setsockopt(so, SOL_SOCKET, SO_RCVBUF, (const char *)&bufsz, sizeof bufsz);
             setsockopt(so, SOL_SOCKET, SO_SNDBUF, (const char *)&bufsz, sizeof bufsz);
+            // Windows fails the next recvfrom with WSAECONNRESET when a datagram
+            // hits a closed port; turn that error report off for game sockets.
+            BOOL noreset = FALSE;
+            DWORD nbytes = 0;
+            WSAIoctl(so, SIO_UDP_CONNRESET, &noreset, sizeof noreset, NULL, 0, &nbytes, NULL, NULL);
         }
         int32_t fd = fd_alloc(so, st == SOCK_DGRAM);
         if (fd < 0) { closesocket(so); ret = -1; err = BERR_EMFILE; break; }
@@ -412,13 +436,19 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         }
         int ready = 0;
         for (int fd = 0; fd < nfds; fd++) {
-            PNetSock *k = fd_get(fd);
-            if (!k) continue;
             uint32_t byte = (uint32_t)fd >> 3, bit = 1u << ((uint32_t)fd & 7u);
             int want_r = inp[0] && byte < insz[0] && (inp[0][byte] & bit);
             int want_w = inp[1] && byte < insz[1] && (inp[1][byte] & bit);
-            int r = want_r && sock_ready(k, 0);
-            int w = want_w && sock_ready(k, 1);
+            int r = 0, w = 0;
+            if (fd == 200) {
+                r = want_r && mc_nex_vfd_ready(fd, 0);
+                w = want_w && mc_nex_vfd_ready(fd, 1);
+            } else {
+                PNetSock *k = fd_get(fd);
+                if (!k) continue;
+                r = want_r && sock_ready(k, 0);
+                w = want_w && sock_ready(k, 1);
+            }
             if (r && outp[0] && byte < outsz[0]) outp[0][byte] |= (uint8_t)bit;
             if (w && outp[1] && byte < outsz[1]) outp[1][byte] |= (uint8_t)bit;
             if (r || w) ready++;
@@ -443,12 +473,20 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
                 int32_t fd = (int32_t)le_ld32(dst + off);
                 uint16_t events = le_ld16(dst + off + 4ull);
                 uint16_t revents = 0;
-                PNetSock *k = fd_get(fd);
-                if (!k) {
-                    revents = PNET_POLLNVAL;
+                if (fd == 200) {
+                    if ((events & PNET_POLLIN) && mc_nex_vfd_ready(fd, 0)) revents |= PNET_POLLIN;
+                    if ((events & PNET_POLLOUT) && mc_nex_vfd_ready(fd, 1)) revents |= PNET_POLLOUT;
+                    static int vfd_logs, vfd_ready_logs;
+                    if (vfd_logs < 3) { netlog("poll vfd=%d events=0x%x -> revents=0x%x", fd, events, revents); vfd_logs++; }
+                    if (revents && vfd_ready_logs < 3) { netlog("poll vfd=%d READY (revents=0x%x)", fd, revents); vfd_ready_logs++; }
                 } else {
-                    if ((events & PNET_POLLIN) && sock_ready(k, 0)) revents |= PNET_POLLIN;
-                    if ((events & PNET_POLLOUT) && sock_ready(k, 1)) revents |= PNET_POLLOUT;
+                    PNetSock *k = fd_get(fd);
+                    if (!k) {
+                        revents = PNET_POLLNVAL;
+                    } else {
+                        if ((events & PNET_POLLIN) && sock_ready(k, 0)) revents |= PNET_POLLIN;
+                        if ((events & PNET_POLLOUT) && sock_ready(k, 1)) revents |= PNET_POLLOUT;
+                    }
                 }
                 le_st16(dst + off + 6ull, revents);
                 if (revents) ready++;
@@ -524,7 +562,11 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
             int e = WSAGetLastError();
             if (big) free(big);
             if (e == WSAEWOULDBLOCK) { ret = -1; err = BERR_EAGAIN; }
-            else if (e == WSAECONNRESET) { ret = -1; err = BERR_ECONNRESET; }
+            else if (e == WSAECONNRESET) {
+                static int rst_log;
+                if (rst_log < 8) { rst_log++; netlog("recvfrom WSAECONNRESET fd=%d", (int)fd); }
+                ret = -1; err = BERR_ECONNRESET;
+            }
             else { ret = -1; err = wsa_err(e); }
             break;
         }
@@ -552,6 +594,7 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         int r;
         if (k->is_dgram) {
             if (k->peer_port == 0) { ret = -1; err = BERR_EDESTADDRREQ; break; }
+            if (natcheck_handle(k, k->peer_ip, k->peer_port, buf, len)) { ret = (int32_t)len; break; }
             if (pc_relay_enabled() && pc_relay_is_virtual(k->peer_ip)) {
                 if (!pc_relay_active() || len > 60000) { ret = -1; err = BERR_ENETUNREACH; }
                 else if (pc_relay_send(sock_local_port(k), k->peer_ip, k->peer_port, buf, (int)len) >= 0) ret = (int32_t)len;
@@ -590,6 +633,7 @@ static void pc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
                     dport = k->peer_port;
                 } else { ret = -1; err = BERR_EDESTADDRREQ; break; }
             }
+            if (natcheck_handle(k, dip, dport, buf, len)) { ret = (int32_t)len; break; }
             if (pc_relay_enabled() && pc_relay_is_virtual(dip)) {
                 if (!pc_relay_active() || len > 60000) { ret = -1; err = BERR_ENETUNREACH; }
                 else if (pc_relay_send(sock_local_port(k), dip, dport, buf, (int)len) >= 0) ret = (int32_t)len;
@@ -1013,6 +1057,90 @@ static int own_ipv4(uint8_t ip[4]) {
     }
     ip[0] = 169; ip[1] = 254; ip[2] = 1; ip[3] = 1;
     return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Pia NAT check emulation.  The DNS layer maps nncs1-* to 127.0.0.1 and
+// nncs2-* to 127.0.0.2.  Pia sends 16-byte probes (big-endian u32 type, port,
+// IPv4, address) to UDP 10025 (and 10125) and expects a 16-byte answer that
+// carries the port and IPv4 the server saw: we answer right here and report
+// this PC's real LAN IPv4 and the real UDP port of the socket, so Pia learns
+// an address that other players can reach.  Dummy probes to 33334/33335 are
+// dropped (the real server never answers them).
+// ---------------------------------------------------------------------------
+static uint32_t nc_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static void nc_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static int natcheck_ip_kind(const uint8_t ip[4]) {
+    if (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1) return 1; // nncs1
+    if (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 2) return 2; // nncs2
+    return 0;
+}
+static int natcheck_handle(PNetSock *k, const uint8_t dip[4], uint16_t dport,
+                           const uint8_t *data, uint32_t len) {
+    int kind = natcheck_ip_kind(dip);
+    if (!kind) return 0;
+    static int seen, seen_drop;
+    if (dport != 10025 && dport != 10125) {
+        // Pia support server (g<id>-%.p.srv.nintendo.net -> 127.0.0.1): the real
+        // server never answers ports 33334/33335/34343. Drop everything here
+        // silently; a real sendto to a closed local port raises WSAECONNRESET.
+        if (seen_drop < 24) { seen_drop++; netlog("natcheck drop dst=%u.%u.%u.%u:%u len=%u", dip[0], dip[1], dip[2], dip[3], dport, len); }
+        return 1;
+    }
+    if (!data || len < 16) return 1;
+    uint32_t type = nc_be32(data);
+    // The real UDP port of this socket.  Bind an ephemeral port if the guest
+    // has not bound it yet, so the answer names a port that really exists.
+    struct sockaddr_in got;
+    int gl = (int)sizeof got;
+    memset(&got, 0, sizeof got);
+    uint16_t my_port = 0;
+    if (getsockname(k->s, (struct sockaddr *)&got, &gl) == 0) my_port = ntohs(got.sin_port);
+    if (my_port == 0) {
+        struct sockaddr_in any;
+        memset(&any, 0, sizeof any);
+        any.sin_family = AF_INET;
+        any.sin_addr.s_addr = htonl(INADDR_ANY);
+        any.sin_port = 0;
+        if (bind(k->s, (struct sockaddr *)&any, sizeof any) == 0) {
+            gl = (int)sizeof got;
+            if (getsockname(k->s, (struct sockaddr *)&got, &gl) == 0) my_port = ntohs(got.sin_port);
+        }
+        k->bound = 1;
+    }
+    if (my_port) k->local_port = my_port;
+    static uint8_t cached_pub[4];
+    static int have_pub;
+    if (!have_pub) {
+        if (own_ipv4(cached_pub) != 0) { cached_pub[0] = 127; cached_pub[1] = 0; cached_pub[2] = 0; cached_pub[3] = 1; }
+        have_pub = 1;
+    }
+    const uint8_t *pub = cached_pub;
+    uint8_t from_ip[4];
+    memcpy(from_ip, dip, 4);
+    uint16_t from_port = dport;
+    if (type == 2) {
+        from_ip[0] = 127; from_ip[1] = 0; from_ip[2] = 0; from_ip[3] = (uint8_t)(kind == 1 ? 2 : 1);
+    } else if (type == 3 || type == 102) {
+        from_port = (uint16_t)(dport == 10025 ? 10125 : 10025);
+    }
+    uint8_t resp[16];
+    nc_put_be32(resp, type);
+    nc_put_be32(resp + 4, (uint32_t)my_port);
+    nc_put_be32(resp + 8, nc_be32(pub));
+    nc_put_be32(resp + 12, nc_be32(dip));
+    rxq_push(k, from_ip, from_port, resp, 16);
+    if (seen < 32) {
+        seen++;
+        netlog("natcheck probe type=%u dst=%u.%u.%u.%u:%u -> reply port=%u ip=%u.%u.%u.%u from %u.%u.%u.%u:%u",
+               type, dip[0], dip[1], dip[2], dip[3], dport, (unsigned)my_port,
+               pub[0], pub[1], pub[2], pub[3], from_ip[0], from_ip[1], from_ip[2], from_ip[3], (unsigned)from_port);
+    }
+    return 1;
 }
 
 // Directed broadcast addresses of the active IPv4 LAN adapters (for example

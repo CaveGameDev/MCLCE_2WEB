@@ -25,8 +25,21 @@ int mc_save_boot_restore(void);
 // Ask the browser bridge to snapshot /save to IndexedDB now (async in JS).
 void mc_save_flush(void);
 
+// Save-commit notification (called by fs_wiiu.c after each successful commit;
+// increments a counter that the page polls to flush the save mirror at once).
+void mc_save_notify_changed(void);
+unsigned mc_save_change_seq(void);
+
 // Number of files restored at boot (0 if none / not run yet).
 int mc_save_restored_count(void);
+
+// World name of the save being played (for the online server list).
+// fs_wiiu.c calls mc_save_note_open() with the host path of every save file
+// system request, so the world the player loaded or created is remembered.
+// mc_world_name_current() reads the name from <save>/<id>.ext (UTF-32LE at
+// offset 0) and returns 1 when a name was found, else 0 and out stays empty.
+void mc_save_note_open(const char *path);
+int mc_world_name_current(char *out, int cap);
 
 #ifdef __cplusplus
 }

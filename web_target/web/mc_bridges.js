@@ -366,6 +366,25 @@
     return false;
   }
 
+  // Fast save-commit watcher: fs_wiiu.c calls mc_save_notify_changed() after
+  // each successful commit (counter in wasm memory, visible across pthreads).
+  // When it changes, flush the /save mirror to localStorage + IndexedDB now.
+  function pollSaveChanges() {
+    var M = getModule();
+    if (!M) return 0;
+    var fnSeq = fnOf(M, '_mc_save_change_seq');
+    if (!fnSeq) return 0;
+    var seq = 0;
+    try { seq = fnSeq() >>> 0; } catch (e) { return 0; }
+    if (state.lastSaveSeq === undefined) { state.lastSaveSeq = seq; return 0; }
+    if (seq !== state.lastSaveSeq) {
+      state.lastSaveSeq = seq;
+      try { flushSave('commit'); } catch (e2) {}
+      return 1;
+    }
+    return 0;
+  }
+
   function logSaveRestoreOnce() {
     if (state.saveRestoredLogged) return;
     var M = getModule();
@@ -423,6 +442,15 @@
       try { if (state._audioRetry && state._audioRetry.unref) state._audioRetry.unref(); } catch (e3) {}
     }
 
+    // Save mirror: poll the wasm commit counter quickly so a world save is
+    // stored within ~0.7 s of the game's Commit (auto-persist stays as backup).
+    if (typeof setInterval === 'function') {
+      state._saveTimer = setInterval(function () {
+        try { pollSaveChanges(); } catch (e4) {}
+      }, 700);
+      try { if (state._saveTimer && state._saveTimer.unref) state._saveTimer.unref(); } catch (e5) {}
+    }
+
     // Audio unlock on first user gesture anywhere (ui.js also does this on the
     // canvas; this covers the drawer buttons / keyboard starts).
     if (page && typeof page.addEventListener === 'function') {
@@ -463,6 +491,8 @@
     state.audioTimer = 0;
     try { if (state._audioRetry) clearInterval(state._audioRetry); } catch (e4) {}
     state._audioRetry = 0;
+    try { if (state._saveTimer) clearInterval(state._saveTimer); } catch (e5) {}
+    state._saveTimer = 0;
   }
 
   // Explicit attach (used by auto-start and tests / ui.js hooks).
@@ -610,6 +640,8 @@
     start: startLoops,
     stop: stopLoops,
     tickInput: tickInput,
+    flushSave: flushSave,
+    pollSaveChanges: pollSaveChanges,
     tickAudio: tickAudio,
     drainAudioFallback: drainAudioFallback,
     flushSave: flushSave,

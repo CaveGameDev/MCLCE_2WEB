@@ -144,7 +144,7 @@ COMMON_FLAGS=(
   -sMAX_WEBGL_VERSION=2
   -sMIN_WEBGL_VERSION=2
   -sFULL_ES3=1
-  -sEXPORTED_FUNCTIONS='["_main","_mc_input_set_state","_mc_input_reset_state","_mc_input_poll","_mc_audio_bridge_head_ptr","_mc_audio_bridge_available","_mc_audio_bridge_consume","_mc_audio_bridge_ring_ptr","_mc_audio_bridge_w_ptr","_mc_audio_bridge_r_ptr","_mc_audio_bridge_ring_frames","_mc_audio_get_sample_rate","_mc_audio_queued_frames","_mc_save_flush","_mc_save_restored_count","_mc_swkbd_web_out_ptr","_mc_swkbd_web_submit"]'
+  -sEXPORTED_FUNCTIONS='["_main","_mc_input_set_state","_mc_input_reset_state","_mc_input_poll","_mc_audio_bridge_head_ptr","_mc_audio_bridge_available","_mc_audio_bridge_consume","_mc_audio_bridge_ring_ptr","_mc_audio_bridge_w_ptr","_mc_audio_bridge_r_ptr","_mc_audio_bridge_ring_frames","_mc_audio_get_sample_rate","_mc_audio_queued_frames","_mc_save_flush","_mc_save_restored_count","_mc_save_change_seq","_mc_swkbd_web_out_ptr","_mc_swkbd_web_submit"]'
   -sEXPORTED_RUNTIME_METHODS='["ccall","cwrap","UTF8ToString","HEAPU8","HEAPF32","HEAP32","HEAP16","getValue","setValue","lengthBytesUTF8","stringToUTF8"]'
   "${PTHREAD_FLAGS[@]}"
   -I"${SCRIPT_DIR}/stubs"

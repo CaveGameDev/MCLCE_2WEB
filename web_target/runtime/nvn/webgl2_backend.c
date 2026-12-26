@@ -1866,6 +1866,21 @@ static char *wgl2_transform_stage_src(const char *src, int stage) {
     return out;
 }
 
+/* sh01_ps is the banner composition shader.  The Maxwell translator names
+   samplers in encounter order (t0, t1), not NVN texture-slot order, and for
+   sh01_ps the reflected handle offsets are t0=40 (NVN slot 1, Banner_Atlas)
+   and t1=32 (NVN slot 0, banner_base).  Every other shader is sequential.
+   Remap these uniforms back to the NVN slots that the draw phase binds to
+   fragment texture units 16+slot. */
+#define WGL2_BANNER_FS_HASH32      0x2c5a6819ull
+#define WGL2_BANNER_FS_FIRST100    0x48dfc1382f6974adull
+#define WGL2_BANNER_FS_STAGE       0xa463d0d474abcee9ull
+#define WGL2_BANNER_FS_FULL        0xb7084106163fdcd9ull
+static bool wgl2_is_banner_fs_hash(uint64_t h) {
+    return h == WGL2_BANNER_FS_HASH32 || h == WGL2_BANNER_FS_FIRST100 ||
+           h == WGL2_BANNER_FS_STAGE || h == WGL2_BANNER_FS_FULL;
+}
+
 static void wgl2_setup_program_bindings(Wgl2Program *wp, const char *vsrc, const char *fsrc) {
     wp->n_ubo_binds = 0;
     GLint nblocks = 0;
@@ -1955,6 +1970,10 @@ static void wgl2_setup_program_bindings(Wgl2Program *wp, const char *vsrc, const
         else if (wgl2_src_has_ident(vsrc, base)) stage = 0;
         else stage = 1;
         int slot = wgl2_parse_trailing_num(base, -1);
+        if (stage == 1 && wgl2_is_banner_fs_hash(wp->fs_hash)) {
+            if (strcmp(base, "t0") == 0) slot = 1;
+            else if (strcmp(base, "t1") == 0) slot = 0;
+        }
         if (slot < 0) slot = seq[stage] % 16;
         seq[stage]++;
         if (slot > 15) slot %= 16;

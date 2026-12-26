@@ -60,6 +60,72 @@ Check it with `https://switchserver.banditplaysyt222.workers.dev/health`.
 No KV, D1 or secrets are needed; the only binding is the `RelayRoom` Durable
 Object in `wrangler.toml`.
 
+## NEX 4.0.3 login endpoint (thin broker)
+
+The same Worker answers NEX 4.0.3 login for Switch-style clients on `/nex`
+(and on `/` when the request is a WebSocket upgrade). It does only the login
+broker job, not game hosting:
+
+- PRUDP Lite over WebSocket: SYN/CONNECT/PING/DATA/ACK, server stream 1 (auth)
+  and 2 (secure), same WebSocket or a new one (stateless ticket).
+- Auth protocol 10 methods 1, 2, 3, 4, 5, 6. Login replies with a random user id
+  (PID), a Kerberos ticket, and the station URL `address=0.0.0.1;port=1;sid=2`
+  (NEX 4 same-address rule). The name is always `Player{N}`.
+- Secure protocol 11: `Register` / `RegisterEx` return a connection id and a
+  public station URL; the other secure methods return empty/dummy replies.
+- Any other RMC protocol or method is logged and answered with
+  `Core::NotImplemented` (0x80010002). No game state is kept.
+- No extra Durable Object or storage: NEX runs in the Worker request only, so
+  it stays friendly to the free plan. Gameplay datagrams still use
+  `/room/<id>`.
+
+Log lines start with `[nex]`. Test locally with `node build/tmp/test_nex.mjs`
+(no network or game needed).
+
+## Live server list page (`GET /` and `GET /servers`)
+
+The Worker is also the hub where hosted worlds are listed. Each game client
+keeps all of its hosting code; the Worker only links clients (NEX hub for
+matchmaking and presence, `/room/<id>` for gameplay datagrams) and shows what
+is live right now:
+
+- `GET /` in a browser (no WebSocket upgrade) returns a small HTML page:
+  the live server count and one box per hosted world, refreshed every 2 s
+  from `/servers`. `GET /?format=json` returns the JSON instead.
+- `GET /servers` (aliases `/servers.json`, `/api/servers`) returns JSON from
+the `NEXHUB` Durable Object:
+  `{ ok, count, updated, servers: [{ sessionId, sessionIdHex, worldName,
+  description, host: { pid, name, userId }, stats: { players, max, min, open,
+  gameMode, attribs, uptimeSec, ... }, players: [{ pid, name, userId, host }]
+  }] }`. Box title line: `(- WorldName; SessionID/`. Only GET/HEAD are
+  allowed (405 otherwise); host station URLs are not made public.
+- A server is live while its host (or owner) connection is open; the
+  session leaves the list when the host disconnects.
+- `worldName` is the name the host client announces from its save file
+  (`<save>/<id>.ext`, field 0 = world name), else the matchmake session
+  description when the game sends one, else a clean NUL-bracketed name
+  (UTF-16LE, or ASCII with two words) from the game's `109/11` application
+  buffer, else `"<host name>'s World"`.
+  `userId` is the player's 64-bit account id hex, `pid` is the NEX user id.
+- `POST /worldname?sid=<sid>` with the world name as the plain-text body (or
+  `?name=<hex>`): the host client sends this once when the game opens its
+  session (`109/38` create or `109/11` app buffer update). The hub stores the
+  name on the player record and the player's live sessions, and also puts it
+  in the session description when the game left that empty, so matchmake
+  replies to other clients carry the world name too. `GET` is 405, `OPTIONS`
+  is 204, an empty name is 400. The clients keep all hosting code; the Worker
+  only passes the name along.
+- How the clients find the name: `web_target/runtime/mc_save.c` notes the save
+  id touched last (`mc_save_note_open`, called by `fs_wiiu.c`) and reads the
+  UTF-32LE world name at offset 0 of `<save>/save_1/<id>.ext` (newest `.ext`
+  when no id is known). `web_target/runtime/mc_nex.c` spots the game's
+  protocol 109 method 38/11 frame and posts `/worldname?sid=<sid>`.
+- Test locally with `node build/tmp/test_servers.mjs`.
+
+After `wrangler deploy`, the `NEXHUB` Durable Object can keep running the
+previous code for up to 5 minutes (Cloudflare deferred code updates) while it
+is active; the new code applies after it hibernates or that delay ends.
+
 ## Use it from the web page
 
 The page bridge `web_target/web/mc_net.js` reads the server address from, in

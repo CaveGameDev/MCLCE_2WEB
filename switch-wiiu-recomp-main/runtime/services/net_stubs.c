@@ -488,7 +488,7 @@ static void nsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     case 21: { // ResolveEx: echo the FQDN + out u32 InnerResult
         char fqdn[0x100];
         ipc_buf_read_cstr(req, 0, fqdn, sizeof fqdn);
-        if (g_nsd_calls < 64u) {
+        if (g_nsd_calls < 256u) {
             g_nsd_calls++;
             LOG("[nsd] cmd %u resolve '%s'\n", req->cmd, fqdn);
         }
@@ -513,6 +513,11 @@ static uint32_t g_dns_calls;
 // NEX server emulator.  MC_NEX_IP overrides the target (default 127.0.0.1).
 static int dns_nex_map(const char *name, uint8_t ip[4]) {
     if (!name) return 0;
+    // Pia NAT check hosts.  Pia needs two DIFFERENT addresses on the same port,
+    // so nncs1 -> 127.0.0.1 and nncs2 -> 127.0.0.2; pc_net.c answers the
+    // NAT check probes to these addresses locally.
+    if (strstr(name, "nncs1-")) { ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1; return 1; }
+    if (strstr(name, "nncs2-")) { ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 2; return 1; }
     if (!strstr(name, ".s.n.srv.nintendo.net") && !strstr(name, "g28c77600")) return 0;
     ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1;
     const char *e = getenv("MC_NEX_IP");
@@ -557,7 +562,7 @@ static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
     case 2: { // GetHostByNameRequest
         char name[0x200];
         ipc_buf_read_cstr(req, 0, name, sizeof name);
-        if (g_dns_calls < 64u) {
+        if (g_dns_calls < 256u) {
             g_dns_calls++;
             LOG("[dns] GetHostByName '%s' -> not found\n", name);
         }
@@ -581,7 +586,7 @@ static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
         uint32_t use_nsd = ipc_in_u32(req, 0);
         uint8_t nex_ip[4];
         int mapped = dns_nex_map(node, nex_ip);
-        if (g_dns_calls < 64u) {
+        if (g_dns_calls < 256u) {
             g_dns_calls++;
             LOG("[dns] GetAddrInfo node='%s' service='%s' nsd=%u -> %s\n",
                 node, service, use_nsd, mapped ? "local NEX" : "not found");
@@ -599,7 +604,7 @@ static void sfdnsres_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp)
                     int n2 = dns_write_addrinfo(o->addr + (uint64_t)n, cap - (size_t)n, nex_ip, 2);
                     if (n2 > 0) n += n2;
                 }
-                if (g_dns_calls <= 64u) {
+                if (g_dns_calls <= 256u) {
                     LOG("[dns] map '%s' -> %u.%u.%u.%u serialized=%d outcap=%u\n",
                         node, nex_ip[0], nex_ip[1], nex_ip[2], nex_ip[3], n, (unsigned)cap);
                 }

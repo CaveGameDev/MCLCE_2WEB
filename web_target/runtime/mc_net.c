@@ -40,6 +40,10 @@
 #include "wiiu_platform.h"
 #include "mc_net.h"
 
+// Virtual fd from the libcurl -> NEX bridge (mc_nex.c), fd 200. Weak fallback
+// keeps host builds that do not link mc_nex.c working.
+__attribute__((weak)) int mc_nex_vfd_ready(int fd, int for_write) { (void)fd; (void)for_write; return 0; }
+
 #if defined(__EMSCRIPTEN__)
 #include <emscripten.h>
 #define MC_NET_KEEPALIVE EMSCRIPTEN_KEEPALIVE
@@ -366,6 +370,83 @@ static int net_udp_tx_locked(NetSock *sk, const uint8_t dst_ip[4], uint16_t dst_
     return (int)len;
 }
 
+// ----------------------------------------------------------------------------
+// Pia NAT check emulation.  The DNS layer maps nncs1-* to 127.0.0.1 and
+// nncs2-* to 127.0.0.2.  Pia sends 16-byte probes (big-endian u32 type, port,
+// IPv4, address) to UDP 10025/10125 and expects a 16-byte answer that carries
+// the port and IPv4 the server saw.  Without an answer Pia never creates its
+// station, so the game cannot host or join.  Answer locally with this
+// client's station address (169.254.1.1) and the socket's own port, which is
+// the port the station URL advertises.  Probes to any other port (the support
+// server, 33334/33335/34343) are dropped silently like on the real server.
+// ----------------------------------------------------------------------------
+static uint32_t nc_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+static void nc_put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
+}
+static int natcheck_ip_kind(const uint8_t ip[4]) {
+    if (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 1) return 1; // nncs1
+    if (ip[0] == 127 && ip[1] == 0 && ip[2] == 0 && ip[3] == 2) return 2; // nncs2
+    return 0;
+}
+static int natcheck_handle(NetSock *sk, const uint8_t dip[4], uint16_t dport,
+                           const uint8_t *data, uint32_t len) {
+    int kind = natcheck_ip_kind(dip);
+    if (!kind) return 0;
+    static int seen, seen_drop;
+    if (dport != 10025 && dport != 10125) {
+        if (seen_drop < 24) { seen_drop++; LOG("[mc_net] natcheck drop dst=%u.%u.%u.%u:%u len=%u\n", dip[0], dip[1], dip[2], dip[3], (unsigned)dport, (unsigned)len); }
+        return 1;
+    }
+    if (!data || len < 16) return 1;
+    uint32_t type = nc_be32(data);
+    // A socket that has not bound a port yet gets an ephemeral port now, so
+    // the answer names a port that really exists for this station.
+    if (!sk->bound || !sk->local_port) {
+        sk->local_port = net_next_port();
+        sk->bound = 1;
+    }
+    uint8_t pub[4];
+    ip_unpack(shm_self_ip_le(), pub);
+    uint8_t from_ip[4];
+    memcpy(from_ip, dip, 4);
+    uint16_t from_port = dport;
+    if (type == 2) {
+        from_ip[0] = 127; from_ip[1] = 0; from_ip[2] = 0; from_ip[3] = (uint8_t)(kind == 1 ? 2 : 1);
+    } else if (type == 3 || type == 102) {
+        from_port = (uint16_t)(dport == 10025 ? 10125 : 10025);
+    }
+    uint8_t resp[16];
+    nc_put_be32(resp, type);
+    nc_put_be32(resp + 4, (uint32_t)sk->local_port);
+    nc_put_be32(resp + 8, nc_be32(pub));
+    nc_put_be32(resp + 12, nc_be32(dip));
+    if (sk->q_count < NET_SOCK_Q) {
+        int pi = net_pkt_alloc();
+        if (pi >= 0) {
+            NetPkt *p = &g_pkts[pi];
+            p->len = 16;
+            p->src_port = from_port;
+            p->dst_port = sk->local_port;
+            le_st32(p->src_ip, ip_pack(from_ip));
+            memcpy(p->data, resp, 16);
+            sk->q[sk->q_tail] = (uint8_t)pi;
+            sk->q_tail = (uint8_t)((sk->q_tail + 1u) % NET_SOCK_Q);
+            sk->q_count++;
+            g_stats.rx_packets++;
+        }
+    }
+    if (seen < 32) {
+        seen++;
+        LOG("[mc_net] natcheck probe type=%u dst=%u.%u.%u.%u:%u -> reply port=%u ip=%u.%u.%u.%u from %u.%u.%u.%u:%u\n",
+            (unsigned)type, dip[0], dip[1], dip[2], dip[3], (unsigned)dport, (unsigned)sk->local_port,
+            pub[0], pub[1], pub[2], pub[3], from_ip[0], from_ip[1], from_ip[2], from_ip[3], (unsigned)from_port);
+    }
+    return 1;
+}
+
 // Pop one datagram from the RX queue of a socket. Returns the copied length
 // (0 for a zero-length datagram), or -1 when the queue is empty.
 static int net_sock_recv_locked(NetSock *sk, uint8_t *out, uint32_t maxlen) {
@@ -494,12 +575,17 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         int ready = 0;
         if (outp[0] || outp[1] || outp[2]) {
             for (int fd = 0; fd < nfds; fd++) {
-                NetSock *sk = net_sock_from_fd(fd);
-                if (!sk) continue;
                 int r = 0, w = 0;
                 uint32_t byte = (uint32_t)fd >> 3, bit = 1u << ((uint32_t)fd & 7u);
-                if (inp[0] && byte < insz[0] && (inp[0][byte] & bit)) r = bsd_sock_ready_read_locked(sk);
-                if (inp[1] && byte < insz[1] && (inp[1][byte] & bit)) w = bsd_sock_ready_write_locked(sk);
+                if (fd == 200) {
+                    if (inp[0] && byte < insz[0] && (inp[0][byte] & bit)) r = mc_nex_vfd_ready(fd, 0);
+                    if (inp[1] && byte < insz[1] && (inp[1][byte] & bit)) w = mc_nex_vfd_ready(fd, 1);
+                } else {
+                    NetSock *sk = net_sock_from_fd(fd);
+                    if (!sk) continue;
+                    if (inp[0] && byte < insz[0] && (inp[0][byte] & bit)) r = bsd_sock_ready_read_locked(sk);
+                    if (inp[1] && byte < insz[1] && (inp[1][byte] & bit)) w = bsd_sock_ready_write_locked(sk);
+                }
                 if (r && outp[0] && byte < outsz[0]) outp[0][byte] |= (uint8_t)bit;
                 if (w && outp[1] && byte < outsz[1]) outp[1][byte] |= (uint8_t)bit;
                 if (r || w) ready++;
@@ -525,12 +611,17 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
                 int32_t fd = (int32_t)le_ld32(dst + off);
                 uint16_t events = le_ld16(dst + off + 4ull);
                 uint16_t revents = 0;
-                NetSock *sk = net_sock_from_fd(fd);
-                if (!sk) {
-                    revents = POLLNVAL_;
+                if (fd == 200) {
+                    if ((events & POLLIN_) && mc_nex_vfd_ready(fd, 0)) revents |= POLLIN_;
+                    if ((events & POLLOUT_) && mc_nex_vfd_ready(fd, 1)) revents |= POLLOUT_;
                 } else {
-                    if ((events & POLLIN_) && bsd_sock_ready_read_locked(sk)) revents |= POLLIN_;
-                    if ((events & POLLOUT_) && bsd_sock_ready_write_locked(sk)) revents |= POLLOUT_;
+                    NetSock *sk = net_sock_from_fd(fd);
+                    if (!sk) {
+                        revents = POLLNVAL_;
+                    } else {
+                        if ((events & POLLIN_) && bsd_sock_ready_read_locked(sk)) revents |= POLLIN_;
+                        if ((events & POLLOUT_) && bsd_sock_ready_write_locked(sk)) revents |= POLLOUT_;
+                    }
                 }
                 le_st16(dst + off + 6ull, revents);
                 if (revents) ready++;
@@ -610,8 +701,9 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         uint32_t len = (uint32_t)(bsz > 0xFFFFFFFFull ? 0xFFFFFFFFull : bsz);
         if (!sk->is_dgram) { ret = -1; err = BERR_ENOTCONN; break; }
         if (!sk->connected) { ret = -1; err = BERR_EDESTADDRREQ; break; }
+        if (natcheck_handle(sk, sk->peer_ip, sk->peer_port, buf, len)) { ret = (int32_t)len; err = 0; break; }
         int r = net_udp_tx_locked(sk, sk->peer_ip, sk->peer_port, buf, len);
-        if (r < 0) { ret = -1; err = (uint32_t)(-r); } else ret = r;
+        if (r < 0) { ret = -1; err = (uint32_t)(-r); LOG("[mc_net] bsd Send fd=%d len=%u -> err=%d\n", fd, (unsigned)len, (int)err); } else ret = r;
         break;
     }
 
@@ -628,11 +720,12 @@ static void mc_bsd_handler(HleService *s, HleIpcReq *req, HleIpcResp *resp) {
         uint16_t dport = 0;
         if (parse_sockaddr(abuf, asz, dip, &dport) != 0) {
             if (sk->connected) { memcpy(dip, sk->peer_ip, 4); dport = sk->peer_port; }
-            else { ret = -1; err = BERR_EDESTADDRREQ; break; }
+            else { ret = -1; err = BERR_EDESTADDRREQ; LOG("[mc_net] bsd SendTo fd=%d bad sockaddr asz=%u\n", fd, (unsigned)asz); break; }
         }
         uint32_t len = (uint32_t)(bsz > 0xFFFFFFFFull ? 0xFFFFFFFFull : bsz);
+        if (natcheck_handle(sk, dip, dport, buf, len)) { ret = (int32_t)len; err = 0; break; }
         int r = net_udp_tx_locked(sk, dip, dport, buf, len);
-        if (r < 0) { ret = -1; err = (uint32_t)(-r); } else ret = r;
+        if (r < 0) { ret = -1; err = (uint32_t)(-r); LOG("[mc_net] bsd SendTo fd=%d len=%u -> err=%d\n", fd, (unsigned)len, (int)err); } else ret = r;
         break;
     }
 
