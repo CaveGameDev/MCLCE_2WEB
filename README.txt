@@ -1,4 +1,4 @@
-Minecraft: Nintendo Switch Edition — web dist (build 20261226-020358)
+Minecraft: Nintendo Switch Edition — web dist (build 20261226-022254)
 
 Serve locally (COOP/COEP + Range + sw.js):
     python serve.py 8765

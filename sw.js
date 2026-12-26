@@ -11,11 +11,11 @@
  *   3. MIME fixups for .wasm / .js / .json when the host sends the wrong type.
  *   4. Network-first caching of small shell assets, with offline fallback.
  *
- * The build script stamps 20261226-020358 (see build_out.sh).
+ * The build script stamps 20261226-022254 (see build_out.sh).
  */
 'use strict';
 
-var SW_BUILD = '20261226-020358';
+var SW_BUILD = '20261226-022254';
 var VERSION = 'mc-web-' + SW_BUILD;
 var STATIC_CACHE = VERSION + '-static';
 
